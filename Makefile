@@ -20,10 +20,16 @@ APP_VERSION := 1.0.0
 ARCH       := -march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE
 CFLAGS     := -g -Wall -O2 -ffunction-sections $(ARCH) $(DEFINES)
 CXXFLAGS   := $(CFLAGS) -std=gnu++17 -fno-rtti
-CXXFLAGS   += -I$(DEVKITPRO)/libnx/include -I$(PORTLIBS)/include -D__SWITCH__
+CXXFLAGS   += -I$(DEVKITPRO)/libnx/include -I$(PORTLIBS)/include \
+              -I$(PORTLIBS)/include/SDL2 -D__SWITCH__ -pthread
 ASFLAGS    := -g $(ARCH)
 LDFLAGS    = -specs=$(DEVKITPRO)/libnx/switch.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map)
-LIBS       := -lcurl -lmbedtls -lmbedx509 -lmbedcrypto -lz -lnx
+LDFLAGS    += -pthread
+LIBS       := -Wl,--start-group \
+              -lcurl -lmbedtls -lmbedx509 -lmbedcrypto \
+              -lSDL2_ttf -lSDL2 -lfreetype -lharfbuzz -lbz2 -lpng -lz \
+              -lEGL -lGLESv2 -lglapi -ldrm_nouveau -lnx \
+              -Wl,--end-group
 LIBDIRS    := $(PORTLIBS) $(LIBNX)
 
 ifneq ($(BUILD),$(notdir $(CURDIR)))

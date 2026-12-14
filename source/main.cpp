@@ -2,10 +2,12 @@
 
 #include "json_parser.hpp"
 #include "patch_exporter.hpp"
+#include "ui.hpp"
 
 #include <curl/curl.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cctype>
 #include <cstdio>
@@ -16,8 +18,10 @@
 #include <iterator>
 #include <string>
 #include <sys/stat.h>
+#include <thread>
 #include <utility>
 #include <vector>
+#include <SDL.h>
 #include <unistd.h>
 
 namespace {
@@ -387,7 +391,19 @@ std::vector<std::string> listSavedPatches() {
         }
     }
     closedir(directory);
-    std::sort(patches.begin(), patches.end());
+    std::sort(patches.begin(), patches.end(), [](const std::string& left,
+                                                  const std::string& right) {
+        struct stat leftStatus {};
+        struct stat rightStatus {};
+        const std::string leftPath = kPatchDirectory + "/" + left;
+        const std::string rightPath = kPatchDirectory + "/" + right;
+        const bool leftExists = stat(leftPath.c_str(), &leftStatus) == 0;
+        const bool rightExists = stat(rightPath.c_str(), &rightStatus) == 0;
+        if (leftExists && rightExists && leftStatus.st_mtime != rightStatus.st_mtime) {
+            return leftStatus.st_mtime > rightStatus.st_mtime;
+        }
+        return left < right;
+    });
     return patches;
 }
 
@@ -432,58 +448,9 @@ std::string wifiStatus(bool nifmReady) {
     return connectionType == NifmInternetConnectionType_WiFi ? "Wi-Fi online" : "online";
 }
 
-void renderHome(const AppConfig& config, bool nifmReady, bool createdConfig,
-                const std::string& configError) {
-    consoleClear();
-    std::printf("FC27-Gemini-Patcher | Gerenciador de Mods\n\n");
-    std::printf("Rede: %s\n", wifiStatus(nifmReady).c_str());
-    std::printf("API Key: %s\n", maskApiKey(config.apiKey).c_str());
-    std::printf("Title ID: %s\n", config.titleId.c_str());
-    std::printf("Patch ativo: %s\n", activePatchName(config.titleId).c_str());
-    std::printf("Patches salvos: %u\n\n",
-                static_cast<unsigned int>(listSavedPatches().size()));
-    if (createdConfig || config.apiKey == kDefaultApiKey) {
-        std::printf("Edite %s/config.json e configure api_key.\n\n",
-                    kAppDirectory.c_str());
-    } else if (!configError.empty()) {
-        std::printf("Configuracao: %s\n\n", configError.c_str());
-    }
-    std::printf("[A] Gerar patch IA   [X] Presets rapidos\n");
-    std::printf("[Y] Gerenciar patches salvos\n");
-    std::printf("[L] Configurar Title ID   [B] Relatorio do ultimo patch\n");
-    std::printf("[+] Sair\n");
-    consoleUpdate(nullptr);
-}
-
 std::size_t countField(const Value& patch, const char* field) {
     const Value* value = patch.find(field);
     return value != nullptr && value->isArray() ? value->asArray().size() : 0;
-}
-
-void waitForAnyButton() {
-    PadState pad;
-    padInitializeDefault(&pad);
-    while (appletMainLoop()) {
-        padUpdate(&pad);
-        if (padGetButtons(&pad) == 0) {
-            break;
-        }
-        consoleUpdate(nullptr);
-    }
-    while (appletMainLoop()) {
-        padUpdate(&pad);
-        if (padGetButtonsDown(&pad) != 0) {
-            break;
-        }
-        consoleUpdate(nullptr);
-    }
-}
-
-void showMessage(const std::string& message) {
-    consoleClear();
-    std::printf("%s\n\nPressione qualquer botao para voltar.", message.c_str());
-    consoleUpdate(nullptr);
-    waitForAnyButton();
 }
 
 bool extractGeminiText(const Value& response, std::string& text,
@@ -544,6 +511,11 @@ std::size_t receiveHttpBody(char* data, std::size_t size, std::size_t count,
         return 0;
     }
     return bytes;
+}
+
+std::size_t discardHttpBody(char*, std::size_t size, std::size_t count,
+                            void*) {
+    return size * count;
 }
 
 Value makeGeminiRequest(const std::string& prompt) {
@@ -736,9 +708,6 @@ bool generateFromPrompt(const AppConfig& config, const std::string& prompt,
         return false;
     }
 
-    consoleClear();
-    std::printf("Consultando Gemini e preparando os arquivos do mod...\n");
-    consoleUpdate(nullptr);
     Value patch;
     std::string error;
     if (!requestPatch(config, prompt, patch, error)) {
@@ -767,67 +736,43 @@ const std::vector<std::string>& presets() {
     return values;
 }
 
-bool choosePreset(PadState& pad, std::string& prompt) {
-    std::size_t selected = 0;
-    while (appletMainLoop()) {
-        consoleClear();
-        std::printf("Presets rapidos - FC 27\nUse Cima/Baixo e A para escolher.\n\n");
-        for (std::size_t index = 0; index < presets().size(); ++index) {
-            std::printf("%c %s\n", index == selected ? '>' : ' ',
-                        presets()[index].c_str());
-        }
-        std::printf("\n[B] Voltar");
-        consoleUpdate(nullptr);
+struct PatchEntry {
+    std::string filename;
+    std::string title;
+    std::string summary;
+    std::string prompt;
+    bool active = false;
+};
 
-        padUpdate(&pad);
-        const u64 buttons = padGetButtonsDown(&pad);
-        if ((buttons & HidNpadButton_B) != 0) {
-            return false;
+std::vector<PatchEntry> loadPatchEntries(const std::string& titleId) {
+    std::vector<PatchEntry> entries;
+    const std::string activeName = activePatchName(titleId);
+    for (const std::string& filename : listSavedPatches()) {
+        PatchEntry entry;
+        entry.filename = filename;
+        Value patch;
+        std::string error;
+        if (readJsonFile(kPatchDirectory + "/" + filename, patch, error) &&
+            patch.isObject()) {
+            entry.title = getString(patch, "patch_name", filename);
+            entry.summary = getString(patch, "summary", "Sem resumo.");
+            entry.prompt = getString(patch, "original_prompt");
+            entry.active = entry.title == activeName;
+        } else {
+            entry.title = filename;
+            entry.summary = "JSON invalido; pressione Minus para remover.";
         }
-        if ((buttons & HidNpadButton_Up) != 0) {
-            selected = (selected + presets().size() - 1) % presets().size();
-        } else if ((buttons & HidNpadButton_Down) != 0) {
-            selected = (selected + 1) % presets().size();
-        } else if ((buttons & HidNpadButton_A) != 0) {
-            prompt = presets()[selected];
-            return true;
-        }
+        entries.push_back(std::move(entry));
     }
-    return false;
-}
-
-bool confirmDelete(PadState& pad) {
-    consoleClear();
-    std::printf("Excluir este arquivo da biblioteca?\n[A] Confirmar   [B] Cancelar");
-    consoleUpdate(nullptr);
-    while (appletMainLoop()) {
-        padUpdate(&pad);
-        if (padGetButtons(&pad) == 0) {
-            break;
-        }
-    }
-    while (appletMainLoop()) {
-        padUpdate(&pad);
-        const u64 buttons = padGetButtonsDown(&pad);
-        if ((buttons & HidNpadButton_A) != 0) {
-            return true;
-        }
-        if ((buttons & HidNpadButton_B) != 0) {
-            return false;
-        }
-    }
-    return false;
+    return entries;
 }
 
 bool activateSavedPatch(const std::string& filename, const AppConfig& config,
                         std::string& message) {
     Value patch;
     std::string error;
-    if (!readJsonFile(kPatchDirectory + "/" + filename, patch, error)) {
-        message = error;
-        return false;
-    }
-    if (!patch_exporter::validatePatch(patch, error)) {
+    if (!readJsonFile(kPatchDirectory + "/" + filename, patch, error) ||
+        !patch_exporter::validatePatch(patch, error)) {
         message = error;
         return false;
     }
@@ -840,140 +785,230 @@ bool activateSavedPatch(const std::string& filename, const AppConfig& config,
         return false;
     }
     message = "Patch ativado: " + getString(patch, "patch_name") +
-              "\nLayeredFS: " +
-              patch_exporter::getRomfsDirectory(config.titleId);
+              "\nLayeredFS: " + patch_exporter::getRomfsDirectory(config.titleId);
     return true;
 }
 
-void runPatchManager(PadState& pad, const AppConfig& config) {
-    std::vector<std::string> files = listSavedPatches();
-    if (files.empty()) {
-        showMessage("A biblioteca de patches esta vazia.");
-        return;
-    }
-    std::size_t selected = 0;
-    while (appletMainLoop()) {
-        consoleClear();
-        std::printf("Gerenciador de patches (%u)\n", static_cast<unsigned int>(files.size()));
-        std::printf("Ativo: %s\n\n", activePatchName(config.titleId).c_str());
-        const std::size_t start = selected > 5 ? selected - 5 : 0;
-        const std::size_t finish = std::min(files.size(), start + 11);
-        for (std::size_t index = start; index < finish; ++index) {
-            std::printf("%c %s\n", index == selected ? '>' : ' ',
-                        files[index].c_str());
-        }
-        std::printf("\n[Cima/Baixo] Navegar  [A] Ativar  [R] Desativar\n");
-        std::printf("[Minus] Excluir  [B] Voltar");
-        consoleUpdate(nullptr);
-
-        padUpdate(&pad);
-        const u64 buttons = padGetButtonsDown(&pad);
-        if ((buttons & HidNpadButton_B) != 0) {
-            return;
-        }
-        if ((buttons & HidNpadButton_Up) != 0) {
-            selected = (selected + files.size() - 1) % files.size();
-        } else if ((buttons & HidNpadButton_Down) != 0) {
-            selected = (selected + 1) % files.size();
-        } else if ((buttons & HidNpadButton_A) != 0) {
-            std::string message;
-            activateSavedPatch(files[selected], config, message);
-            showMessage(message);
-        } else if ((buttons & HidNpadButton_R) != 0) {
-            std::string error;
-            if (patch_exporter::deactivatePatchFiles(config.titleId, error)) {
-                showMessage(error.empty() ? "Arquivos gerados desativados do LayeredFS."
-                                          : error);
-            } else {
-                showMessage(error);
-            }
-        } else if ((buttons & HidNpadButton_Minus) != 0 &&
-                   confirmDelete(pad)) {
-            const std::string path = kPatchDirectory + "/" + files[selected];
-            if (std::remove(path.c_str()) != 0) {
-                showMessage("Nao foi possivel excluir o arquivo selecionado.");
-            } else {
-                files = listSavedPatches();
-                if (files.empty()) {
-                    showMessage("Patch excluido. A biblioteca esta vazia.");
-                    return;
-                }
-                selected = std::min(selected, files.size() - 1);
-                showMessage("Patch excluido da biblioteca. Arquivos ja ativados permanecem; "
-                            "use [R] para desativa-los.");
-            }
-        }
-    }
-}
-
-void showLastPatchReport(const AppConfig& config) {
+std::string reportForPatch(const std::string& path, const AppConfig& config) {
     Value patch;
     std::string error;
-    if (!readJsonFile(kLastPatchPath, patch, error) || !patch.isObject()) {
-        showMessage("Nenhum relatorio disponivel.\n" + error);
-        return;
+    if (!readJsonFile(path, patch, error) || !patch.isObject()) {
+        return error.empty() ? "Relatorio de patch invalido." : error;
     }
-    const std::string report =
-        "Patch: " + getString(patch, "patch_name", "sem nome") +
-        "\nResumo: " + getString(patch, "summary", "sem resumo") +
-        "\nJogadores: " + std::to_string(countField(patch, "players")) +
-        "\nTransferencias: " + std::to_string(countField(patch, "transfers")) +
-        "\nTimes: " + std::to_string(countField(patch, "teams")) +
-        "\nTextos: " + std::to_string(countField(patch, "locale_edits")) +
-        "\nArquivo da biblioteca: " +
-        getString(patch, "library_file", kLastPatchPath) +
-        "\nLua: " + patch_exporter::getRomfsDirectory(config.titleId) +
-        "/data/fifarna/lua/assets/ai_squad_overrides.lua" +
-        "\nStrings: " + patch_exporter::getRomfsDirectory(config.titleId) +
-        "/data/locale/ai_patch_strings.txt" +
-        "\nINI: " + patch_exporter::getRomfsDirectory(config.titleId) +
-        "/locale.ini" +
-        "\nManifesto: " + patch_exporter::getRomfsDirectory(config.titleId) +
-        "/ai_patch_manifest.json";
-    showMessage(report);
+    return "Patch: " + getString(patch, "patch_name", "sem nome") +
+           "\nResumo: " + getString(patch, "summary", "sem resumo") +
+           "\nJogadores: " + std::to_string(countField(patch, "players")) +
+           "\nTransferencias: " + std::to_string(countField(patch, "transfers")) +
+           "\nTimes: " + std::to_string(countField(patch, "teams")) +
+           "\nTextos alterados: " + std::to_string(countField(patch, "locale_edits")) +
+           "\nArquivo: " + getString(patch, "library_file", path) +
+           "\nLua: " + patch_exporter::getRomfsDirectory(config.titleId) +
+           "/data/fifarna/lua/assets/ai_squad_overrides.lua" +
+           "\nStrings: " + patch_exporter::getRomfsDirectory(config.titleId) +
+           "/data/locale/ai_patch_strings.txt" +
+           "\nINI: " + patch_exporter::getRomfsDirectory(config.titleId) +
+           "/locale.ini" +
+           "\nManifesto: " + patch_exporter::getRomfsDirectory(config.titleId) +
+           "/ai_patch_manifest.json";
 }
 
-bool configureTitleId(AppConfig& config, std::string& message) {
+bool testGeminiConnection(const AppConfig& config, std::string& message) {
+    CURL* curl = curl_easy_init();
+    if (curl == nullptr) {
+        message = "Nao foi possivel iniciar libcurl.";
+        return false;
+    }
+    char* escapedKey = curl_easy_escape(
+        curl, config.apiKey.c_str(), static_cast<int>(config.apiKey.size()));
+    if (escapedKey == nullptr) {
+        curl_easy_cleanup(curl);
+        message = "Nao foi possivel codificar a chave da API.";
+        return false;
+    }
+    const std::string url = std::string(kGeminiBaseUrl) + config.model +
+                            "?key=" + escapedKey;
+    curl_free(escapedKey);
+    CURLcode result = curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
+    if (result == CURLE_OK) {
+        result = curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
+    }
+    if (result == CURLE_OK) {
+        result = curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
+    }
+    if (result == CURLE_OK) {
+        result = curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
+    }
+    if (result == CURLE_OK) {
+        result = curl_easy_setopt(curl, CURLOPT_CAINFO, kCaBundlePath.c_str());
+    }
+    if (result == CURLE_OK) {
+        result = curl_easy_setopt(curl, CURLOPT_TIMEOUT, 30L);
+    }
+    if (result == CURLE_OK) {
+        result = curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 15L);
+    }
+    if (result == CURLE_OK) {
+        result = curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, discardHttpBody);
+    }
+    long status = 0;
+    if (result == CURLE_OK) {
+        result = curl_easy_perform(curl);
+        if (result == CURLE_OK) {
+            curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
+        }
+    }
+    curl_easy_cleanup(curl);
+    if (result != CURLE_OK) {
+        message = std::string("Conexao Gemini falhou: ") + curl_easy_strerror(result);
+        return false;
+    }
+    if (status < 200 || status >= 300) {
+        message = "Gemini respondeu HTTP " + std::to_string(status) +
+                  ". Confira a chave e a quota.";
+        return false;
+    }
+    message = "Conexao HTTPS e chave Gemini validadas com sucesso.";
+    return true;
+}
+
+void configureTitleId(AppConfig& config, std::string& message) {
     std::string titleId;
     if (!showKeyboard("Digite o Title ID (16 digitos hex)", 16, titleId)) {
-        return false;
+        return;
     }
     if (!patch_exporter::validTitleId(titleId)) {
         message = "Title ID invalido. Sao necessarios 16 caracteres hexadecimais.";
-        return false;
+        return;
     }
     const std::string previous = config.titleId;
     config.titleId = titleId;
-    std::string error;
-    if (!saveConfig(config, error)) {
+    if (!saveConfig(config, message)) {
         config.titleId = previous;
-        message = error;
-        return false;
+        return;
     }
     message = "Title ID salvo: " + config.titleId;
-    return true;
 }
 
-void waitForPlus() {
-    PadState pad;
-    padConfigureInput(1, HidNpadStyleSet_NpadStandard);
-    padInitializeDefault(&pad);
-    while (appletMainLoop()) {
-        padUpdate(&pad);
-        if ((padGetButtonsDown(&pad) & HidNpadButton_Plus) != 0) {
+std::string batteryStatus(bool psmReady) {
+    if (!psmReady) {
+        return "--";
+    }
+    u32 percentage = 0;
+    if (R_FAILED(psmGetBatteryChargePercentage(&percentage))) {
+        return "--";
+    }
+    return std::to_string(percentage) + "%";
+}
+
+void buildUiState(graphical_ui::State& state,
+                  const AppConfig& config,
+                  const std::vector<PatchEntry>& patches,
+                  const std::string& activeName,
+                  const std::string& networkStatus,
+                  const std::string& battery,
+                  bool sidebarFocus,
+                  const std::string& notice,
+                  bool createdConfig,
+                  const std::string& configError) {
+    state.wifiStatus = networkStatus;
+    state.wifiOnline = networkStatus == "Wi-Fi online" || networkStatus == "online";
+    state.apiConfigured = !config.apiKey.empty() && config.apiKey != kDefaultApiKey;
+    state.titleId = config.titleId;
+    state.battery = battery;
+    state.activePatch = activeName;
+    state.sidebarFocus = sidebarFocus;
+    state.notice = notice;
+    if (createdConfig || !state.apiConfigured) {
+        state.notice = "Edite " + kConfigPath + " para configurar sua API Key.";
+    } else if (!configError.empty() && state.notice.empty()) {
+        state.notice = configError;
+    }
+    state.cards.clear();
+
+    switch (state.page) {
+        case graphical_ui::Page::Generate:
+            state.pageTitle = "Gerar Patch com IA";
+            state.pageDescription = "Descreva a alteracao; Gemini prepara o patch e exporta para LayeredFS.";
+            state.cards.push_back({"Criar patch personalizado",
+                                   "Abra o teclado do Switch e descreva seu pedido para o FC 27.",
+                                   state.apiConfigured ? "GEMINI AI" : "CONFIGURAR"});
+            for (auto iterator = patches.rbegin();
+                 iterator != patches.rend() && state.cards.size() < 5; ++iterator) {
+                if (!iterator->prompt.empty()) {
+                    state.cards.push_back({"Repetir: " + iterator->title,
+                                           iterator->prompt, "RECENTE"});
+                }
+            }
+            state.footer = sidebarFocus
+                ? "[A] Abrir aba   [Direita] Conteudo   [Cima/Baixo] Abas   [+] Sair"
+                : "[A] Novo patch   [Cima/Baixo] Navegar   [Esquerda] Abas   [B] Relatorio   [+] Sair";
+            state.countLabel = std::to_string(state.cards.size()) + " ITENS";
             break;
-        }
-        consoleUpdate(nullptr);
+        case graphical_ui::Page::Presets:
+            state.pageTitle = "Presets Rapidos";
+            state.pageDescription = "Escolha uma ideia pronta e gere seu patch em um passo.";
+            for (const std::string& preset : presets()) {
+                state.cards.push_back({preset, "Gerar uma proposta estruturada para o EA Sports FC 27.",
+                                       "PRONTO"});
+            }
+            state.footer = sidebarFocus
+                ? "[A] Abrir aba   [Direita] Conteudo   [Cima/Baixo] Abas   [+] Sair"
+                : "[A] Gerar preset   [Cima/Baixo] Navegar   [Esquerda] Abas   [B] Relatorio   [+] Sair";
+            state.countLabel = "4 PRESETS";
+            break;
+        case graphical_ui::Page::Library:
+            state.pageTitle = "Biblioteca de Patches";
+            state.pageDescription = "Ative, revise ou remova os patches salvos neste console.";
+            for (const PatchEntry& patch : patches) {
+                state.cards.push_back({patch.title, patch.summary,
+                                       patch.active ? "ATIVO NO JOGO" : "PRONTO"});
+            }
+            if (state.cards.empty()) {
+                state.cards.push_back({"Biblioteca vazia",
+                                       "Gere seu primeiro patch na aba Gerar Patch (IA).",
+                                       "SEM PATCHES"});
+            }
+            state.footer = sidebarFocus
+                ? "[A] Abrir aba   [Direita] Conteudo   [Cima/Baixo] Abas   [+] Sair"
+                : "[A] Ativar   [X] Desativar   [Y] Detalhes   [-] Excluir   [B] Relatorio   [+] Sair";
+            state.countLabel = std::to_string(patches.size()) + " PATCHES";
+            break;
+        case graphical_ui::Page::Settings:
+            state.pageTitle = "Configuracoes";
+            state.pageDescription = "Identidade do jogo, API do Gemini e certificados HTTPS.";
+            state.cards.push_back({"Title ID do EA FC 27", config.titleId,
+                                   patch_exporter::validTitleId(config.titleId)
+                                       ? "CONFIGURADO" : "CONFIGURAR"});
+            state.cards.push_back({"Chave da API Gemini",
+                                   maskApiKey(config.apiKey) + "  |  " + kConfigPath,
+                                   state.apiConfigured ? "CONFIGURADA" : "PENDENTE"});
+            state.cards.push_back({"Testar conexao Gemini",
+                                   "Verifica HTTPS, certificado raiz e acesso ao modelo " +
+                                       config.model + ".",
+                                   "TESTAR"});
+            state.cards.push_back({"Certificados TLS",
+                                   kCaBundlePath + "  |  GTS Root R1 + R4",
+                                   "CA BUNDLE"});
+            state.footer = sidebarFocus
+                ? "[A] Abrir aba   [Direita] Conteudo   [Cima/Baixo] Abas   [+] Sair"
+                : "[A] Abrir/editar   [Cima/Baixo] Navegar   [Esquerda] Abas   [B] Relatorio   [+] Sair";
+            state.countLabel = "4 OPCOES";
+            break;
+    }
+    state.selectedCard = state.cards.empty()
+        ? 0 : std::min(state.selectedCard, state.cards.size() - 1);
+    if (sidebarFocus) {
+        state.footer += "   [Direita] Selecionar";
     }
 }
 
 }  // namespace
 
 int main() {
-    consoleInit(nullptr);
     padConfigureInput(1, HidNpadStyleSet_NpadStandard);
 
-    bool nifmReady = R_SUCCEEDED(nifmInitialize(NifmServiceType_User));
+    const bool nifmReady = R_SUCCEEDED(nifmInitialize(NifmServiceType_User));
+    const bool psmReady = R_SUCCEEDED(psmInitialize());
     const Result socketResult = socketInitializeDefault();
     const bool socketReady = R_SUCCEEDED(socketResult);
     const bool curlReady = socketReady &&
@@ -995,50 +1030,417 @@ int main() {
         configError += caError;
     }
 
-    if (!socketReady || !curlReady) {
-        std::printf("Falha ao inicializar rede/libcurl.\n");
-        std::printf("socket: 0x%08X\n", static_cast<unsigned int>(socketResult));
-        std::printf("Pressione [+] para sair.");
-        consoleUpdate(nullptr);
-        waitForPlus();
-    } else {
-        PadState pad;
-        padInitializeDefault(&pad);
-        std::string message;
-        while (appletMainLoop()) {
-            renderHome(config, nifmReady, createdConfig, configError);
-            padUpdate(&pad);
-            const u64 buttons = padGetButtonsDown(&pad);
+    graphical_ui::Interface interface;
+    std::string uiError;
+    if (!interface.initialize(uiError)) {
+        if (curlReady) {
+            curl_global_cleanup();
+        }
+        if (socketReady) {
+            socketExit();
+        }
+        if (psmReady) {
+            psmExit();
+        }
+        if (nifmReady) {
+            nifmExit();
+        }
+        return 1;
+    }
 
-            if ((buttons & HidNpadButton_Plus) != 0) {
-                break;
-            }
-            if ((buttons & HidNpadButton_A) != 0) {
+    PadState pad;
+    padInitializeDefault(&pad);
+    graphical_ui::State uiState;
+    graphical_ui::Page page = graphical_ui::Page::Generate;
+    bool sidebarFocus = true;
+    std::size_t selectedCard = 0;
+    std::size_t selectedPage = 0;
+    std::vector<PatchEntry> patches = loadPatchEntries(config.titleId);
+    std::string activeName = activePatchName(config.titleId);
+    std::string notice;
+    std::string modalTitle;
+    std::string modalBody;
+    std::size_t modalScroll = 0;
+    bool deleteConfirmation = false;
+    bool loading = false;
+    bool pendingExit = false;
+    bool workerIsTest = false;
+    std::atomic<bool> workerDone{true};
+    std::thread worker;
+    std::string workerMessage;
+    bool workerSuccess = false;
+    bool running = true;
+    std::string networkStatus = wifiStatus(nifmReady);
+    std::string battery = batteryStatus(psmReady);
+    Uint32 nextStatusRefresh = SDL_GetTicks() + 1000;
+    Uint32 nextAnalogRepeat = 0;
+    Uint32 frameRemainder = 0;
+
+    const graphical_ui::Page pages[] = {
+        graphical_ui::Page::Generate,
+        graphical_ui::Page::Presets,
+        graphical_ui::Page::Library,
+        graphical_ui::Page::Settings
+    };
+
+    const auto setModal = [&](const std::string& title, const std::string& body) {
+        modalTitle = title;
+        modalBody = body;
+        modalScroll = 0;
+        deleteConfirmation = false;
+    };
+
+    const auto launchPatch = [&](const std::string& prompt) {
+        if (!curlReady) {
+            setModal("Rede indisponivel", "A inicializacao de socket/libcurl falhou.");
+            return;
+        }
+        if (worker.joinable()) {
+            worker.join();
+        }
+        const AppConfig configSnapshot = config;
+        workerMessage.clear();
+        workerSuccess = false;
+        workerIsTest = false;
+        workerDone.store(false, std::memory_order_relaxed);
+        loading = true;
+        modalTitle.clear();
+        try {
+            worker = std::thread([&, prompt, configSnapshot]() {
+                workerSuccess = generateFromPrompt(
+                    configSnapshot, prompt, caBundleReady, workerMessage);
+                workerDone.store(true, std::memory_order_release);
+            });
+        } catch (const std::exception& exception) {
+            workerDone.store(true, std::memory_order_release);
+            loading = false;
+            setModal("Falha ao iniciar", exception.what());
+        }
+    };
+
+    const auto launchConnectionTest = [&]() {
+        if (!curlReady || !caBundleReady || !uiState.apiConfigured) {
+            setModal("Configuracao pendente",
+                     !uiState.apiConfigured
+                         ? "Configure api_key em " + kConfigPath + "."
+                         : "Rede ou cacert.pem indisponivel.");
+            return;
+        }
+        if (worker.joinable()) {
+            worker.join();
+        }
+        const AppConfig configSnapshot = config;
+        workerMessage.clear();
+        workerSuccess = false;
+        workerIsTest = true;
+        workerDone.store(false, std::memory_order_relaxed);
+        loading = true;
+        modalTitle.clear();
+        try {
+            worker = std::thread([&, configSnapshot]() {
+                workerSuccess = testGeminiConnection(configSnapshot, workerMessage);
+                workerDone.store(true, std::memory_order_release);
+            });
+        } catch (const std::exception& exception) {
+            workerDone.store(true, std::memory_order_release);
+            loading = false;
+            setModal("Falha ao iniciar", exception.what());
+        }
+    };
+
+    const auto refreshLibrary = [&]() {
+        patches = loadPatchEntries(config.titleId);
+        activeName = activePatchName(config.titleId);
+    };
+
+    const auto openReport = [&](const std::string& path, const std::string& title) {
+        setModal(title, reportForPatch(path, config));
+    };
+
+    const auto deleteSelectedPatch = [&]() {
+        if (page != graphical_ui::Page::Library || patches.empty() ||
+            patches.size() <= selectedCard) {
+            setModal("Biblioteca vazia", "Nao ha patch selecionado para excluir.");
+            return;
+        }
+        const std::string path =
+            kPatchDirectory + "/" + patches[selectedCard].filename;
+        if (std::remove(path.c_str()) != 0) {
+            setModal("Falha ao excluir", "Nao foi possivel remover o arquivo selecionado.");
+            return;
+        }
+        refreshLibrary();
+        selectedCard = patches.empty() ? 0 :
+            std::min(selectedCard, patches.size() - 1);
+        setModal("Patch removido",
+                 "O JSON foi removido da biblioteca. Arquivos ja aplicados no "
+                 "LayeredFS permanecem ate serem desativados.");
+    };
+
+    const auto activateSelectedPatch = [&]() {
+        if (patches.empty() || selectedCard >= patches.size()) {
+            setModal("Biblioteca vazia", "Gere ou importe um patch antes de ativar.");
+            return;
+        }
+        std::string result;
+        const bool activated = activateSavedPatch(
+            patches[selectedCard].filename, config, result);
+        refreshLibrary();
+        setModal(activated ? "Patch ativado" : "Falha ao ativar", result);
+    };
+
+    const auto deactivateCurrentPatch = [&]() {
+        std::string error;
+        const bool deactivated =
+            patch_exporter::deactivatePatchFiles(config.titleId, error);
+        refreshLibrary();
+        setModal(deactivated ? "LayeredFS atualizado" : "Falha ao desativar",
+                 error.empty() ? "Os arquivos gerados foram removidos."
+                               : error);
+    };
+
+    const auto performAction = [&]() {
+        if (sidebarFocus) {
+            sidebarFocus = false;
+            return;
+        }
+        if (page == graphical_ui::Page::Generate) {
+            if (selectedCard == 0) {
                 std::string prompt;
                 if (showKeyboard("Descreva o patch (ate 500 caracteres)", 500, prompt)) {
-                    generateFromPrompt(config, prompt, caBundleReady, message);
-                    showMessage(message);
+                    launchPatch(prompt);
                 }
-            } else if ((buttons & HidNpadButton_X) != 0) {
-                std::string prompt;
-                if (choosePreset(pad, prompt)) {
-                    generateFromPrompt(config, prompt, caBundleReady, message);
-                    showMessage(message);
+            } else {
+                const std::size_t patchIndex =
+                    patches.size() > selectedCard - 1
+                        ? patches.size() - selectedCard : patches.size();
+                if (patchIndex < patches.size() &&
+                    !patches[patchIndex].prompt.empty()) {
+                    launchPatch(patches[patchIndex].prompt);
                 }
-            } else if ((buttons & HidNpadButton_Y) != 0) {
-                runPatchManager(pad, config);
-            } else if ((buttons & HidNpadButton_L) != 0) {
-                message.clear();
-                if (configureTitleId(config, message)) {
-                    showMessage(message);
-                } else if (!message.empty()) {
-                    showMessage(message);
+            }
+        } else if (page == graphical_ui::Page::Presets) {
+            if (selectedCard < presets().size()) {
+                launchPatch(presets()[selectedCard]);
+            }
+        } else if (page == graphical_ui::Page::Library) {
+            activateSelectedPatch();
+        } else if (page == graphical_ui::Page::Settings) {
+            if (selectedCard == 0) {
+                notice.clear();
+                configureTitleId(config, notice);
+                if (!notice.empty()) {
+                    refreshLibrary();
+                    setModal("Title ID", notice);
+                    notice.clear();
                 }
-            } else if ((buttons & HidNpadButton_B) != 0) {
-                showLastPatchReport(config);
+            } else if (selectedCard == 1) {
+                setModal("Chave da API Gemini",
+                         "Status: " + maskApiKey(config.apiKey) +
+                         "\nEdite api_key em:\n" + kConfigPath +
+                         "\nA chave e armazenada somente no cartao SD.");
+            } else if (selectedCard == 2) {
+                launchConnectionTest();
+            } else {
+                setModal("Certificados TLS",
+                         caBundleReady
+                             ? "cacert.pem disponivel em:\n" + kCaBundlePath +
+                                   "\nRaizes incluídas: GTS Root R1 e GTS Root R4.\n"
+                                   "A verificacao de certificado HTTPS permanece ativa."
+                             : "Bundle de CA indisponivel:\n" + caError);
             }
         }
+    };
+
+    while (running && appletMainLoop()) {
+        const Uint32 frameStart = SDL_GetTicks();
+        if (loading && workerDone.load(std::memory_order_acquire)) {
+            if (worker.joinable()) {
+                worker.join();
+            }
+            loading = false;
+            setModal(workerIsTest
+                         ? (workerSuccess ? "Conexao confirmada" : "Falha na conexao")
+                         : (workerSuccess ? "Patch aplicado" : "Falha ao gerar patch"),
+                     workerMessage);
+            if (!workerIsTest) {
+                refreshLibrary();
+            }
+            if (pendingExit) {
+                running = false;
+            }
+        }
+
+        if (SDL_TICKS_PASSED(SDL_GetTicks(), nextStatusRefresh)) {
+            networkStatus = wifiStatus(nifmReady);
+            battery = batteryStatus(psmReady);
+            activeName = activePatchName(config.titleId);
+            nextStatusRefresh = SDL_GetTicks() + 1000;
+        }
+
+        uiState.page = page;
+        buildUiState(uiState, config, patches, activeName, networkStatus, battery,
+                     sidebarFocus, notice, createdConfig, configError);
+        uiState.loading = loading;
+        uiState.modalTitle = modalTitle;
+        uiState.modalBody = modalBody;
+        uiState.modalScroll = modalScroll;
+        uiState.selectedCard = selectedCard;
+        interface.render(uiState);
+
+        bool touchAction = false;
+        int touchedX = -1;
+        int touchedY = -1;
+        SDL_Event event;
+        while (SDL_PollEvent(&event)) {
+            if (event.type == SDL_QUIT) {
+                pendingExit = true;
+                if (!loading) {
+                    running = false;
+                }
+            } else if (event.type == SDL_FINGERDOWN) {
+                touchedX = static_cast<int>(event.tfinger.x * 1280.0f);
+                touchedY = static_cast<int>(event.tfinger.y * 720.0f);
+            }
+        }
+
+        if (loading) {
+            padUpdate(&pad);
+            if ((padGetButtonsDown(&pad) & HidNpadButton_Plus) != 0) {
+                pendingExit = true;
+            }
+        } else {
+            padUpdate(&pad);
+            const u64 buttons = padGetButtonsDown(&pad);
+            int navigation = 0;
+            if ((buttons & HidNpadButton_Up) != 0) {
+                navigation = -1;
+            } else if ((buttons & HidNpadButton_Down) != 0) {
+                navigation = 1;
+            }
+            const HidAnalogStickState stick = padGetStickPos(&pad, 0);
+            const Uint32 now = SDL_GetTicks();
+            if (navigation == 0 && (stick.y > 15000 || stick.y < -15000) &&
+                SDL_TICKS_PASSED(now, nextAnalogRepeat)) {
+                navigation = stick.y > 15000 ? -1 : 1;
+                nextAnalogRepeat = now + 220;
+            } else if (stick.y <= 15000 && stick.y >= -15000) {
+                nextAnalogRepeat = now;
+            }
+
+            if (!modalTitle.empty()) {
+                if (deleteConfirmation && (buttons & HidNpadButton_A) != 0) {
+                    deleteSelectedPatch();
+                } else if ((buttons & HidNpadButton_B) != 0) {
+                    modalTitle.clear();
+                    modalBody.clear();
+                    deleteConfirmation = false;
+                } else if (navigation != 0) {
+                    const std::size_t lineCount =
+                        static_cast<std::size_t>(std::count(
+                            modalBody.begin(), modalBody.end(), '\n')) + 1;
+                    if (navigation > 0) {
+                        modalScroll = std::min(modalScroll + 1,
+                            lineCount > 11 ? lineCount - 11 : 0);
+                    } else if (modalScroll > 0) {
+                        --modalScroll;
+                    }
+                }
+            } else {
+                if (touchedX >= 16 && touchedX < 280 &&
+                    touchedY >= 96 && touchedY < 96 + 4 * 92) {
+                    selectedPage = static_cast<std::size_t>((touchedY - 96) / 92);
+                    page = pages[selectedPage];
+                    sidebarFocus = false;
+                    selectedCard = 0;
+                } else if (touchedX >= 300 && touchedY >= 166 &&
+                           touchedY < 166 + 4 * 105) {
+                    const std::size_t firstCard =
+                        selectedCard >= 4 ? selectedCard - 3 : 0;
+                    const std::size_t row =
+                        static_cast<std::size_t>((touchedY - 166) / 105);
+                    const std::size_t tappedCard = firstCard + row;
+                    if (tappedCard < uiState.cards.size()) {
+                        selectedCard = tappedCard;
+                        sidebarFocus = false;
+                        touchAction = true;
+                    }
+                }
+
+                if (navigation != 0) {
+                    if (sidebarFocus) {
+                        const int pageCount = 4;
+                        const int current = static_cast<int>(selectedPage);
+                        selectedPage = static_cast<std::size_t>(
+                            (current + navigation + pageCount) % pageCount);
+                        page = pages[selectedPage];
+                        selectedCard = 0;
+                    } else if (!uiState.cards.empty()) {
+                        const std::size_t count = uiState.cards.size();
+                        selectedCard = navigation > 0
+                            ? (selectedCard + 1) % count
+                            : (selectedCard + count - 1) % count;
+                    }
+                }
+
+                if ((buttons & HidNpadButton_Left) != 0) {
+                    sidebarFocus = true;
+                } else if ((buttons & HidNpadButton_Right) != 0) {
+                    sidebarFocus = false;
+                }
+                if ((buttons & HidNpadButton_L) != 0 ||
+                    (buttons & HidNpadButton_R) != 0) {
+                    const int direction =
+                        (buttons & HidNpadButton_R) != 0 ? 1 : -1;
+                    const int current = static_cast<int>(selectedPage);
+                    selectedPage = static_cast<std::size_t>(
+                        (current + direction + 4) % 4);
+                    page = pages[selectedPage];
+                    selectedCard = 0;
+                }
+
+                if ((buttons & HidNpadButton_Plus) != 0) {
+                    running = false;
+                } else if ((buttons & HidNpadButton_B) != 0) {
+                    openReport(kLastPatchPath, "Relatorio do ultimo patch");
+                } else if ((buttons & HidNpadButton_Minus) != 0 &&
+                           page == graphical_ui::Page::Library) {
+                    if (!patches.empty() && selectedCard < patches.size()) {
+                        modalTitle = "Excluir patch?";
+                        modalBody = "Excluir " + patches[selectedCard].title +
+                                    " da biblioteca?\n[A] Confirmar   [B] Cancelar";
+                        modalScroll = 0;
+                        deleteConfirmation = true;
+                    }
+                } else if ((buttons & HidNpadButton_X) != 0 &&
+                           page == graphical_ui::Page::Library) {
+                    deactivateCurrentPatch();
+                } else if ((buttons & HidNpadButton_Y) != 0 &&
+                           page == graphical_ui::Page::Library) {
+                    if (!patches.empty() && selectedCard < patches.size()) {
+                        openReport(kPatchDirectory + "/" +
+                                       patches[selectedCard].filename,
+                                   "Detalhes do patch");
+                    }
+                } else if ((buttons & HidNpadButton_A) != 0 || touchAction) {
+                    performAction();
+                }
+            }
+        }
+
+        frameRemainder += 1000;
+        const Uint32 frameDuration = frameRemainder / 60;
+        frameRemainder %= 60;
+        const Uint32 elapsed = SDL_GetTicks() - frameStart;
+        if (elapsed < frameDuration) {
+            SDL_Delay(frameDuration - elapsed);
+        }
     }
+
+    if (worker.joinable()) {
+        worker.join();
+    }
+    interface.shutdown();
 
     if (curlReady) {
         curl_global_cleanup();
@@ -1049,6 +1451,8 @@ int main() {
     if (nifmReady) {
         nifmExit();
     }
-    consoleExit(nullptr);
+    if (psmReady) {
+        psmExit();
+    }
     return 0;
 }
