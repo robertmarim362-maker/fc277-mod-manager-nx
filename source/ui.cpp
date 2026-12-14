@@ -1,4 +1,5 @@
 #include "ui.hpp"
+#include "qr_code.hpp"
 
 #include <switch.h>
 
@@ -29,6 +30,8 @@ const SDL_Color kOrange{255, 87, 34, 255};
 const SDL_Color kBlue{67, 151, 255, 255};
 const SDL_Color kGreen{61, 207, 123, 255};
 const SDL_Color kRed{245, 85, 82, 255};
+const SDL_Color kDanger{183, 28, 28, 255};
+const SDL_Color kDangerBorder{255, 82, 82, 255};
 const SDL_Color kPanel{24, 29, 37, 255};
 
 std::map<std::string, SDL_Texture*> gTextCache;
@@ -331,7 +334,10 @@ void Interface::render(const State& state) {
     renderTextEllipsized(renderer_, captionFont_,
                          state.apiConfigured ? "API CONFIGURADA" : "API PENDENTE",
                          563, 19, 162, apiColor);
-    renderTextEllipsized(renderer_, captionFont_, "JOGO / TITLE ID",
+    renderTextEllipsized(renderer_, captionFont_,
+                         "PATCH ATIVO: " +
+                             (state.activePatch.empty() ? "Nenhum"
+                                                        : state.activePatch),
                          740, 7, 330, kMuted);
     const std::string gameTitle = state.detectedGameName.empty()
         ? state.titleId : state.detectedGameName + " | " + state.titleId;
@@ -387,10 +393,14 @@ void Interface::render(const State& state) {
     const int contentWidth = kScreenWidth - kSidebarWidth;
     fillRect(contentX, kContentBottom, contentWidth, kFooterHeight, kFooter);
     if (!state.toastMessage.empty()) {
-        fillRect(330, 66, 930, 30, SDL_Color{43, 52, 62, 255});
-        fillRect(330, 66, 4, 30, kOrange);
+        fillRect(330, 66, 930, 30,
+                 state.toastSuccess ? SDL_Color{29, 75, 50, 255}
+                                    : SDL_Color{43, 52, 62, 255});
+        fillRect(330, 66, 4, 30,
+                 state.toastSuccess ? kGreen : kOrange);
         renderTextEllipsized(renderer_, captionFont_, state.toastMessage,
-                             344, 71, 900, kWhite);
+                             344, 71, 900,
+                             state.toastSuccess ? kGreen : kWhite);
     }
     renderTextEllipsized(renderer_, titleFont_, state.pageTitle,
                          330, 105, 690, kWhite);
@@ -419,7 +429,16 @@ void Interface::render(const State& state) {
         const int y = cardY + static_cast<int>(row) * (cardHeight + cardGap);
         const bool selected = index == state.selectedCard;
         fillRect(cardX, y, cardWidth, cardHeight,
-                 selected ? kCardSelected : kCard);
+                 state.cards[index].danger
+                     ? (selected ? SDL_Color{142, 25, 25, 255} : kDanger)
+                     : (selected ? kCardSelected : kCard));
+        if (state.cards[index].danger) {
+            SDL_SetRenderDrawColor(renderer_, kDangerBorder.r,
+                                   kDangerBorder.g, kDangerBorder.b,
+                                   kDangerBorder.a);
+            const SDL_Rect outline{cardX, y, cardWidth, cardHeight};
+            SDL_RenderDrawRect(renderer_, &outline);
+        }
         if (selected) {
             fillRect(cardX, y, 5, cardHeight, kOrange);
             if (!state.sidebarFocus) {
@@ -438,6 +457,8 @@ void Interface::render(const State& state) {
         SDL_Color badgeColor = kBlue;
         if (badge == "ATIVO NO JOGO") {
             badgeColor = kGreen;
+        } else if (badge == "ANTI-BUG" || state.cards[index].danger) {
+            badgeColor = kDangerBorder;
         } else if (badge == "CONFIGURAR") {
             badgeColor = kOrange;
         }
@@ -461,7 +482,51 @@ void Interface::render(const State& state) {
     renderTextEllipsized(renderer_, footerFont_, state.footer,
                          28, kScreenHeight - 32, 1224, kWhite);
 
-    if (state.loading || !state.modalTitle.empty()) {
+    if (state.webSetupActive) {
+        fillRect(0, 0, kScreenWidth, kScreenHeight, SDL_Color{0, 0, 0, 190});
+        const int modalX = 210;
+        const int modalY = 78;
+        const int modalWidth = 860;
+        const int modalHeight = 560;
+        fillRect(modalX, modalY, modalWidth, modalHeight, kPanel);
+        fillRect(modalX, modalY, modalWidth, 5, kOrange);
+        drawText("Configurar API Key pelo celular", modalX + 30,
+                 modalY + 20, titleFont_, kWhite);
+        qr_code::renderQRCode(renderer_, state.webSetupUrl,
+                              modalX + 185, modalY + 310, 270);
+        drawText("1. Escaneie e aceite HTTPS somente apos conferir",
+                 modalX + 390, modalY + 96, captionFont_, kMuted);
+        drawText("a impressao digital abaixo no Switch.",
+                 modalX + 390, modalY + 120, captionFont_, kMuted);
+        const std::size_t tokenStart = state.webSetupUrl.find("/?t=");
+        const std::size_t urlSplit = tokenStart == std::string::npos
+            ? state.webSetupUrl.size() : tokenStart + 1;
+        drawText(state.webSetupUrl.substr(0, urlSplit),
+                 modalX + 25, modalY + 438, captionFont_, kBlue);
+        drawText(state.webSetupUrl.substr(urlSplit),
+                 modalX + 25, modalY + 459, captionFont_, kBlue);
+        drawText("SHA-256 do certificado:", modalX + 390, modalY + 210,
+                 captionFont_, kMuted);
+        const std::size_t fingerprintSplit =
+            state.webSetupFingerprint.find(':', 47);
+        if (fingerprintSplit == std::string::npos) {
+            renderTextEllipsized(renderer_, captionFont_,
+                                 state.webSetupFingerprint,
+                                 modalX + 390, modalY + 237, 430, kWhite);
+        } else {
+            drawText(state.webSetupFingerprint.substr(0, fingerprintSplit),
+                     modalX + 390, modalY + 237, captionFont_, kWhite);
+            drawText(state.webSetupFingerprint.substr(fingerprintSplit + 1),
+                     modalX + 390, modalY + 258, captionFont_, kWhite);
+        }
+        fillRect(modalX + 390, modalY + 340, 420, 1,
+                 SDL_Color{66, 75, 88, 255});
+        drawWrapped(state.webSetupStatus, modalX + 390, modalY + 360,
+                    420, 3, captionFont_, kOrange);
+        drawText("[B] Cancelar e fechar o servidor",
+                 modalX + 30, modalY + modalHeight - 42,
+                 captionFont_, kWhite);
+    } else if (state.loading || !state.modalTitle.empty()) {
         fillRect(0, 0, kScreenWidth, kScreenHeight, SDL_Color{0, 0, 0, 176});
         const int modalX = 300;
         const int modalY = state.loading ? 245 : 170;

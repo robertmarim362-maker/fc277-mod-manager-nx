@@ -37,6 +37,8 @@ int main() {
            "sdmc:/atmosphere/contents/01000000000000AF/romfs");
 
     std::string error;
+    assert(!patch_exporter::cleanAllInjectedMods("../000000000000", false,
+                                                  error));
     assert(patch_exporter::validatePatch(validPatch, error));
 
     Value invalidPatch = validPatch;

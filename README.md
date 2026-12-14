@@ -75,11 +75,19 @@ seleciona abas e cartões.
   biblioteca. A exclusão não remove arquivos já ativos.
 - **Configuracoes:** selecione **Jogo / Title ID** para escolher um jogo
   encontrado ou informar o ID pelo teclado; **Chave da API Gemini** abre o
-  teclado e salva a chave; **Sons da Interface** alterna os efeitos; os outros
-  cartões testam a conexão HTTPS ou mostram o estado do bundle CA.
+  teclado e salva a chave; **Configurar API Key via QR Code (Celular)** inicia
+  um servidor HTTPS local temporário; **Sons da Interface** alterna os efeitos;
+  os outros cartões testam a conexão Gemini ou mostram o estado do bundle CA.
 - Ao reconhecer um jogo, salvar a chave ou aplicar/desativar um patch, a
   interface mostra um aviso temporário. Os sons são gerados em memória com SDL2,
   sem arquivos de áudio externos.
+- A configuração pelo celular gera um certificado TLS aleatório de uso único e
+  um token de pareamento, vinculando o servidor ao IP local do Switch na porta
+  8080. Ao abrir o link, o navegador pode mostrar um aviso de certificado
+  autoassinado: compare o fingerprint SHA-256 exibido no navegador com o
+  fingerprint mostrado no Switch antes de aceitar. O servidor fecha depois de
+  salvar uma única chave, ao cancelar com **B** ou após cinco minutos. A chave
+  não é enviada em HTTP nem transmitida ao Google por essa página.
 - **B** abre o relatório do último patch e fecha relatórios/modais; use Cima/Baixo
   para percorrer o texto.
 - **Esquerda/Direita** alterna o foco entre barra lateral e conteúdo; **L/R**
@@ -102,8 +110,17 @@ sdmc:/atmosphere/contents/<TITLE_ID>/romfs/
 ```
 
 Desative os arquivos gerados com **X** no gerenciador antes de remover o cartão
-SD. O exportador só remove esses quatro caminhos e não apaga outros arquivos ou
-mods.
+SD. O exportador só remove os caminhos gerenciados e não apaga outros arquivos
+ou mods.
+
+## Restaurar o jogo original
+
+O atalho **ZR** abre o modal **Limpar Tudo / Restaurar Jogo Original** em
+qualquer aba. **A** remove os arquivos do mod do jogo e preserva a biblioteca;
+**X** também apaga os JSONs de `patches/` e `last_patch.json`. As duas opções
+preservam `config.json` (incluindo a API Key) e `cacert.pem`. A limpeza remove
+arquivos declarados no manifesto gerenciado e tenta remover somente diretórios
+vazios, preservando outros mods no LayeredFS.
 
 ## Compatibilidade do jogo
 
