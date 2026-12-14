@@ -38,7 +38,10 @@ confirmada do jogo.
 O cliente usa HTTPS com validação de certificado habilitada. Se o console ou a
 versão de `switch-curl` não tiver uma cadeia de certificados confiável, a
 requisição falhará explicitamente; não desative a validação TLS, pois isso pode
-expor sua chave de API.
+expor sua chave de API. Na primeira inicialização, o aplicativo cria
+`sdmc:/switch/FC27-Gemini-Patcher/cacert.pem` com as raízes Google Trust
+Services GTS Root R1 e GTS Root R4 e aponta o `curl` para esse bundle. Um
+arquivo `cacert.pem` que já exista não é sobrescrito.
 
 ## Uso
 

@@ -11,12 +11,14 @@
 #include <cstdio>
 #include <ctime>
 #include <dirent.h>
+#include <fcntl.h>
 #include <fstream>
 #include <iterator>
 #include <string>
 #include <sys/stat.h>
 #include <utility>
 #include <vector>
+#include <unistd.h>
 
 namespace {
 
@@ -26,11 +28,58 @@ const std::string kAppDirectory = "sdmc:/switch/FC27-Gemini-Patcher";
 const std::string kConfigPath = kAppDirectory + "/config.json";
 const std::string kPatchDirectory = kAppDirectory + "/patches";
 const std::string kLastPatchPath = kAppDirectory + "/last_patch.json";
+const std::string kCaBundlePath = kAppDirectory + "/cacert.pem";
 const std::string kDefaultApiKey = "COLE_SUA_API_KEY_AQUI";
 const std::string kDefaultTitleId = "0100000000000000";
 const std::string kDefaultModel = "gemini-2.5-flash";
 const char* kGeminiBaseUrl =
     "https://generativelanguage.googleapis.com/v1beta/models/";
+
+constexpr char kGoogleTrustRootsPem[] = R"FC27CERT(-----BEGIN CERTIFICATE-----
+MIIFVzCCAz+gAwIBAgINAgPlk28xsBNJiGuiFzANBgkqhkiG9w0BAQwFADBHMQsw
+CQYDVQQGEwJVUzEiMCAGA1UEChMZR29vZ2xlIFRydXN0IFNlcnZpY2VzIExMQzEU
+MBIGA1UEAxMLR1RTIFJvb3QgUjEwHhcNMTYwNjIyMDAwMDAwWhcNMzYwNjIyMDAw
+MDAwWjBHMQswCQYDVQQGEwJVUzEiMCAGA1UEChMZR29vZ2xlIFRydXN0IFNlcnZp
+Y2VzIExMQzEUMBIGA1UEAxMLR1RTIFJvb3QgUjEwggIiMA0GCSqGSIb3DQEBAQUA
+A4ICDwAwggIKAoICAQC2EQKLHuOhd5s73L+UPreVp0A8of2C+X0yBoJx9vaMf/vo
+27xqLpeXo4xL+Sv2sfnOhB2x+cWX3u+58qPpvBKJXqeqUqv4IyfLpLGcY9vXmX7w
+Cl7raKb0xlpHDU0QM+NOsROjyBhsS+z8CZDfnWQpJSMHobTSPS5g4M/SCYe7zUjw
+TcLCeoiKu7rPWRnWr4+wB7CeMfGCwcDfLqZtbBkOtdh+JhpFAz2weaSUKK0Pfybl
+qAj+lug8aJRT7oM6iCsVlgmy4HqMLnXWnOunVmSPlk9orj2XwoSPwLxAwAtcvfaH
+szVsrBhQf4TgTM2S0yDpM7xSma8ytSmzJSq0SPly4cpk9+aCEI3oncKKiPo4Zor8
+Y/kB+Xj9e1x3+naH+uzfsQ55lVe0vSbv1gHR6xYKu44LtcXFilWr06zqkUspzBmk
+MiVOKvFlRNACzqrOSbTqn3yDsEB750Orp2yjj32JgfpMpf/VjsPOS+C12LOORc92
+wO1AK/1TD7Cn1TsNsYqiA94xrcx36m97PtbfkSIS5r762DL8EGMUUXLeXdYWk70p
+aDPvOmbsB4om3xPXV2V4J95eSRQAogB/mqghtqmxlbCluQ0WEdrHbEg8QOB+DVrN
+VjzRlwW5y0vtOUucxD/SVRNuJLDWcfr0wbrM7Rv1/oFB2ACYPTrIrnqYNxgFlQID
+AQABo0IwQDAOBgNVHQ8BAf8EBAMCAYYwDwYDVR0TAQH/BAUwAwEB/zAdBgNVHQ4E
+FgQU5K8rJnEaK0gnhS9SZizv8IkTcT4wDQYJKoZIhvcNAQEMBQADggIBAJ+qQibb
+C5u+/x6Wki4+omVKapi6Ist9wTrYggoGxval3sBOh2Z5ofmmWJyq+bXmYOfg6LEe
+QkEzCzc9zolwFcq1JKjPa7XSQCGYzyI0zzvFIoTgxQ6KfF2I5DUkzps+GlQebtuy
+h6f88/qBVRRiClmpIgUxPoLW7ttXNLwzldMXG+gnoot7TiYaelpkttGsN/H9oPM4
+7HLwEXWdyzRSjeZ2axfG34arJ45JK3VmgRAhpuo+9K4l/3wV3s6MJT/KYnAK9y8J
+ZgfIPxz88NtFMN9iiMG1D53Dn0reWVlHxYciNuaCp+0KueIHoI17eko8cdLiA6Ef
+MgfdG+RCzgwARWGAtQsgWSl4vflVy2PFPEz0tv/bal8xa5meLMFrUKTX5hgUvYU/
+Z6tGn6D/Qqc6f1zLXbBwHSs09dR2CQzreExZBfMzQsNhFRAbd03OIozUhfJFfbdT
+6u9AWpQKXCBfTkBdYiJ23//OYb2MI3jSNwLgjt7RETeJ9r/tSQdirpLsQBqvFAnZ
+0E6yove+7u7Y/9waLd64NnHi/Hm3lCXRSHNboTXns5lndcEZOitHTtNCjv0xyBZm
+2tIMPNuzjsmhDYAPexZ3FL//2wmUspO8IFgV6dtxQ/PeEMMA3KgqlbbC1j+Qa3bb
+bP6MvPJwNQzcmRk13NfIRmPVNnGuV/u3gm3c
+-----END CERTIFICATE-----
+-----BEGIN CERTIFICATE-----
+MIICCTCCAY6gAwIBAgINAgPlwGjvYxqccpBQUjAKBggqhkjOPQQDAzBHMQswCQYD
+VQQGEwJVUzEiMCAGA1UEChMZR29vZ2xlIFRydXN0IFNlcnZpY2VzIExMQzEUMBIG
+A1UEAxMLR1RTIFJvb3QgUjQwHhcNMTYwNjIyMDAwMDAwWhcNMzYwNjIyMDAwMDAw
+WjBHMQswCQYDVQQGEwJVUzEiMCAGA1UEChMZR29vZ2xlIFRydXN0IFNlcnZpY2Vz
+IExMQzEUMBIGA1UEAxMLR1RTIFJvb3QgUjQwdjAQBgcqhkjOPQIBBgUrgQQAIgNi
+AATzdHOnaItgrkO4NcWBMHtLSZ37wWHO5t5GvWvVYRg1rkDdc/eJkTBa6zzuhXyi
+QHY7qca4R9gq55KRanPpsXI5nymfopjTX15YhmUPoYRlBtHci8nHc8iMai/lxKvR
+HYqjQjBAMA4GA1UdDwEB/wQEAwIBhjAPBgNVHRMBAf8EBTADAQH/MB0GA1UdDgQW
+BBSATNbrdP9JNqPV2Py1PsVq8JQdjDAKBggqhkjOPQQDAwNpADBmAjEA6ED/g94D
+9J+uHXqnLrmvT/aDHQ4thQEd0dlq7A/Cr8deVl5c1RxYIigL9zC2L7F8AjEA8GE8
+p/SgguMh1YQdc4acLa/KNJvxn7kjNuK8YAOdgLOaVsjh4rsUecrNIdSUtUlD
+-----END CERTIFICATE-----
+)FC27CERT";
 
 struct AppConfig {
     std::string apiKey = kDefaultApiKey;
@@ -89,6 +138,54 @@ bool writeTextFile(const std::string& path, const std::string& contents) {
     output << contents;
     output.flush();
     return output.good();
+}
+
+bool ensureCaBundle(std::string& error) {
+    struct stat status {};
+    if (stat(kCaBundlePath.c_str(), &status) == 0) {
+        if (S_ISREG(status.st_mode)) {
+            return true;
+        }
+        error = "cacert.pem existe, mas nao e um arquivo regular.";
+        return false;
+    }
+    if (errno != ENOENT) {
+        error = "Nao foi possivel verificar cacert.pem no SD.";
+        return false;
+    }
+
+    const int file = open(kCaBundlePath.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0666);
+    if (file < 0) {
+        if (errno == EEXIST && stat(kCaBundlePath.c_str(), &status) == 0 &&
+            S_ISREG(status.st_mode)) {
+            return true;
+        }
+        error = "Nao foi possivel criar cacert.pem no SD.";
+        return false;
+    }
+
+    std::size_t written = 0;
+    const std::size_t length = sizeof(kGoogleTrustRootsPem) - 1;
+    while (written < length) {
+        const ssize_t result = write(file, kGoogleTrustRootsPem + written,
+                                     length - written);
+        if (result < 0 && errno == EINTR) {
+            continue;
+        }
+        if (result <= 0) {
+            close(file);
+            std::remove(kCaBundlePath.c_str());
+            error = "Falha ao gravar os certificados raiz em cacert.pem.";
+            return false;
+        }
+        written += static_cast<std::size_t>(result);
+    }
+    if (close(file) != 0) {
+        std::remove(kCaBundlePath.c_str());
+        error = "Falha ao fechar cacert.pem depois da gravacao.";
+        return false;
+    }
+    return true;
 }
 
 bool readTextFile(const std::string& path, std::string& contents) {
@@ -526,6 +623,7 @@ bool requestPatch(const AppConfig& config, const std::string& prompt,
     optionsOk &= curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response) == CURLE_OK;
     optionsOk &= curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L) == CURLE_OK;
     optionsOk &= curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L) == CURLE_OK;
+    optionsOk &= curl_easy_setopt(curl, CURLOPT_CAINFO, kCaBundlePath.c_str()) == CURLE_OK;
     optionsOk &= curl_easy_setopt(curl, CURLOPT_TIMEOUT, 60L) == CURLE_OK;
     optionsOk &= curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 15L) == CURLE_OK;
     optionsOk &= curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L) == CURLE_OK;
@@ -620,7 +718,7 @@ bool saveGeneratedPatch(Value& patch, const std::string& prompt,
 }
 
 bool generateFromPrompt(const AppConfig& config, const std::string& prompt,
-                        std::string& resultMessage) {
+                        bool caBundleReady, std::string& resultMessage) {
     if (config.apiKey == kDefaultApiKey || config.apiKey.empty()) {
         resultMessage = "Configure api_key em " + kConfigPath + " antes de usar Gemini.";
         return false;
@@ -631,6 +729,10 @@ bool generateFromPrompt(const AppConfig& config, const std::string& prompt,
     }
     if (!isValidModel(config.model)) {
         resultMessage = "Model invalido em config.json; use um nome de modelo simples.";
+        return false;
+    }
+    if (!caBundleReady) {
+        resultMessage = "Bundle de certificados indisponivel: " + kCaBundlePath;
         return false;
     }
 
@@ -884,6 +986,14 @@ int main() {
     if (!configReady && configError.empty()) {
         configError = "Configuracao indisponivel.";
     }
+    std::string caError;
+    const bool caBundleReady = ensureCaBundle(caError);
+    if (!caBundleReady) {
+        if (!configError.empty()) {
+            configError += "\n";
+        }
+        configError += caError;
+    }
 
     if (!socketReady || !curlReady) {
         std::printf("Falha ao inicializar rede/libcurl.\n");
@@ -906,13 +1016,13 @@ int main() {
             if ((buttons & HidNpadButton_A) != 0) {
                 std::string prompt;
                 if (showKeyboard("Descreva o patch (ate 500 caracteres)", 500, prompt)) {
-                    generateFromPrompt(config, prompt, message);
+                    generateFromPrompt(config, prompt, caBundleReady, message);
                     showMessage(message);
                 }
             } else if ((buttons & HidNpadButton_X) != 0) {
                 std::string prompt;
                 if (choosePreset(pad, prompt)) {
-                    generateFromPrompt(config, prompt, message);
+                    generateFromPrompt(config, prompt, caBundleReady, message);
                     showMessage(message);
                 }
             } else if ((buttons & HidNpadButton_Y) != 0) {
