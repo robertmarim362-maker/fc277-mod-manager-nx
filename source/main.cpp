@@ -4,6 +4,7 @@
 #include "patch_exporter.hpp"
 #include "ui.hpp"
 #include "ui_sound.hpp"
+#include "web_config.hpp"
 
 #include <curl/curl.h>
 
@@ -356,8 +357,13 @@ std::string trim(const std::string& text) {
 }
 
 bool isValidApiKey(const std::string& key) {
-    return key.size() >= 20 && key.size() <= 256 &&
-           key.compare(0, 4, "AIza") == 0;
+    if (key.size() < 20 || key.size() > 256 ||
+        key.compare(0, 4, "AIza") != 0) {
+        return false;
+    }
+    return std::all_of(key.begin(), key.end(), [](unsigned char character) {
+        return std::isalnum(character) || character == '_' || character == '-';
+    });
 }
 
 std::string normalizeApiKey(const std::string& input) {
@@ -1171,6 +1177,10 @@ void buildUiState(graphical_ui::State& state,
                                        "Gere seu primeiro patch na aba Gerar Patch (IA).",
                                        "SEM PATCHES"});
             }
+            state.cards.push_back({
+                "Limpar Tudo / Restaurar Jogo Original",
+                "Remove todos os patches do EA FC 27 caso o jogo trave ou fique bugado.",
+                "ANTI-BUG", true});
             state.footer = sidebarFocus
                 ? "[A] Abrir aba   [Direita] Conteudo   [Cima/Baixo] Abas   [+] Sair"
                 : "[A] Ativar   [X] Desativar   [Y] Detalhes   [-] Excluir   [B] Relatorio   [+] Sair";
@@ -1179,6 +1189,10 @@ void buildUiState(graphical_ui::State& state,
         case graphical_ui::Page::Settings:
             state.pageTitle = "Configuracoes";
             state.pageDescription = "Identidade do jogo, API do Gemini e certificados HTTPS.";
+            state.cards.push_back({
+                "Configurar API Key via QR Code (Celular)",
+                "Servidor HTTPS local de uso unico; confira a impressao digital no Switch.",
+                "RECOMENDADO"});
             state.cards.push_back({"Jogo / Title ID",
                                    (config.detectedGameName.empty()
                                         ? "Jogo nao detectado"
@@ -1200,10 +1214,14 @@ void buildUiState(graphical_ui::State& state,
             state.cards.push_back({"Certificados TLS",
                                    kCaBundlePath + "  |  GTS Root R1 + R4",
                                    "CA BUNDLE"});
+            state.cards.push_back({
+                "Limpar Tudo / Restaurar Jogo Original",
+                "Remove todos os patches do EA FC 27 caso o jogo trave ou fique bugado.",
+                "ANTI-BUG", true});
             state.footer = sidebarFocus
                 ? "[A] Abrir aba   [Direita] Conteudo   [Cima/Baixo] Abas   [+] Sair"
                 : "[A] Abrir/editar   [Cima/Baixo] Navegar   [Esquerda] Abas   [B] Relatorio   [+] Sair";
-            state.countLabel = "5 OPCOES";
+            state.countLabel = "7 OPCOES";
             break;
         case graphical_ui::Page::GamePicker:
             state.pageTitle = "Selecionar jogo instalado";
@@ -1229,6 +1247,7 @@ void buildUiState(graphical_ui::State& state,
     if (sidebarFocus) {
         state.footer += "   [Direita] Selecionar";
     }
+    state.footer += "   [ZR] Limpar Tudo (Anti-Bug)";
 }
 
 }  // namespace
@@ -1358,17 +1377,20 @@ int main() {
     std::string activeName = activePatchName(config.titleId);
     std::string notice;
     std::string toastMessage = startupToast;
+    bool toastSuccess = false;
     Uint32 toastUntil = toastMessage.empty() ? 0 : SDL_GetTicks() + 3000;
     std::size_t nextStartupToast = startupToasts.empty() ? 0 : 1;
     std::string modalTitle;
     std::string modalBody;
     std::size_t modalScroll = 0;
     bool deleteConfirmation = false;
+    bool cleanupConfirmation = false;
     bool loading = false;
     bool pendingExit = false;
     bool workerIsTest = false;
     std::atomic<bool> workerDone{true};
     std::thread worker;
+    web_config::Server phoneServer;
     std::string workerMessage;
     bool workerSuccess = false;
     bool running = true;
@@ -1392,8 +1414,10 @@ int main() {
         deleteConfirmation = false;
     };
 
-    const auto showToast = [&](const std::string& message) {
+    const auto showToast = [&](const std::string& message,
+                               bool success = false) {
         toastMessage = message;
+        toastSuccess = success;
         toastUntil = SDL_GetTicks() + 3000;
         nextStartupToast = startupToasts.size();
     };
@@ -1481,6 +1505,85 @@ int main() {
     const auto refreshLibrary = [&]() {
         patches = loadPatchEntries(config.titleId);
         activeName = activePatchName(config.titleId);
+    };
+
+    const auto requestEmergencyCleanup = [&]() {
+        modalTitle = "Limpar tudo e restaurar o jogo?";
+        modalBody =
+            "[A] Remover Mods do Jogo (Recomendado)\n"
+            "Remove apenas os arquivos do mod; preserva biblioteca e API Key.\n\n"
+            "[X] Limpeza Total (Jogo + Patches Salvos)\n"
+            "Remove mods e JSONs salvos; preserva config.json e cacert.pem.\n\n"
+            "[B] Cancelar sem apagar nada";
+        modalScroll = 0;
+        deleteConfirmation = false;
+        cleanupConfirmation = true;
+    };
+
+    const auto confirmEmergencyCleanup = [&](bool clearSavedPatches) {
+        std::string cleanupError;
+        const bool cleaned = patch_exporter::cleanAllInjectedMods(
+            config.titleId, clearSavedPatches, cleanupError);
+        refreshLibrary();
+        if (page == graphical_ui::Page::Library) {
+            selectedCard = patches.empty()
+                ? 1 : std::min(selectedCard, patches.size());
+        }
+        modalTitle.clear();
+        modalBody.clear();
+        cleanupConfirmation = false;
+        if (cleaned) {
+            activeName = "Nenhum";
+            showToast("Limpeza concluida! Jogo restaurado ao original.", true);
+            sounds.playSuccess();
+        } else {
+            activeName = activePatchName(config.titleId);
+            setModal("Limpeza incompleta", cleanupError);
+            sounds.playError();
+        }
+    };
+
+    const auto startPhoneSetup = [&]() {
+        if (!nifmReady || !socketReady) {
+            setModal("Rede indisponivel",
+                     "Inicialize a rede Wi-Fi do Switch antes de configurar pelo celular.");
+            sounds.playError();
+            return;
+        }
+        u32 localAddress = 0;
+        if (R_FAILED(nifmGetCurrentIpAddress(&localAddress)) ||
+            localAddress == 0) {
+            setModal("IP local indisponivel",
+                     "Conecte o Switch ao Wi-Fi e tente novamente.");
+            sounds.playError();
+            return;
+        }
+        std::string startError;
+        const bool started = phoneServer.start(
+            localAddress,
+            [&](const std::string& key, std::string& saveError) {
+                if (!isValidApiKey(key)) {
+                    saveError = "A chave precisa iniciar com AIza e ter ate 256 caracteres.";
+                    return false;
+                }
+                const std::string previous = config.apiKey;
+                config.apiKey = key;
+                if (!saveConfig(config, saveError)) {
+                    config.apiKey = previous;
+                    return false;
+                }
+                return true;
+            },
+            startError);
+        if (!started) {
+            setModal("Servidor HTTPS indisponivel", startError);
+            sounds.playError();
+            return;
+        }
+        modalTitle.clear();
+        modalBody.clear();
+        cleanupConfirmation = false;
+        sounds.playConfirm();
     };
 
     const auto openReport = [&](const std::string& path, const std::string& title) {
@@ -1596,7 +1699,13 @@ int main() {
                 launchPatch(presets()[selectedCard]);
             }
         } else if (page == graphical_ui::Page::Library) {
-            activateSelectedPatch();
+            const std::size_t cleanupIndex =
+                patches.empty() ? 1 : patches.size();
+            if (selectedCard == cleanupIndex) {
+                requestEmergencyCleanup();
+            } else if (selectedCard < patches.size()) {
+                activateSelectedPatch();
+            }
         } else if (page == graphical_ui::Page::GamePicker) {
             if (selectedCard == 0) {
                 std::string message;
@@ -1616,9 +1725,11 @@ int main() {
             }
         } else if (page == graphical_ui::Page::Settings) {
             if (selectedCard == 0) {
+                startPhoneSetup();
+            } else if (selectedCard == 1) {
                 page = graphical_ui::Page::GamePicker;
                 selectedCard = 0;
-            } else if (selectedCard == 1) {
+            } else if (selectedCard == 2) {
                 std::string message;
                 if (configureApiKey(config, message)) {
                     showToast(message);
@@ -1627,7 +1738,7 @@ int main() {
                     setModal("Chave da API Gemini", message);
                     sounds.playError();
                 }
-            } else if (selectedCard == 2) {
+            } else if (selectedCard == 3) {
                 const bool previous = config.soundEnabled;
                 config.soundEnabled = !config.soundEnabled;
                 std::string saveError;
@@ -1655,15 +1766,17 @@ int main() {
                     showToast("Sons da interface desativados.");
                     sounds.shutdown();
                 }
-            } else if (selectedCard == 3) {
+            } else if (selectedCard == 4) {
                 launchConnectionTest();
-            } else {
+            } else if (selectedCard == 5) {
                 setModal("Certificados TLS",
                          caBundleReady
                              ? "cacert.pem disponivel em:\n" + kCaBundlePath +
                                    "\nRaizes incluídas: GTS Root R1 e GTS Root R4.\n"
                                    "A verificacao de certificado HTTPS permanece ativa."
                              : "Bundle de CA indisponivel:\n" + caError);
+            } else if (selectedCard == 6) {
+                requestEmergencyCleanup();
             }
         }
     };
@@ -1694,6 +1807,21 @@ int main() {
             }
         }
 
+        if (phoneServer.active()) {
+            const web_config::Server::Event event = phoneServer.poll();
+            if (event == web_config::Server::Event::KeySaved) {
+                phoneServer.stop();
+                showToast("API Key recebida pelo celular!");
+                sounds.playSuccess();
+            } else if (event == web_config::Server::Event::Error) {
+                sounds.playError();
+                if (!phoneServer.active()) {
+                    setModal("Servidor HTTPS encerrado",
+                             phoneServer.status());
+                }
+            }
+        }
+
         if (SDL_TICKS_PASSED(SDL_GetTicks(), nextStatusRefresh)) {
             networkStatus = wifiStatus(nifmReady);
             battery = batteryStatus(psmReady);
@@ -1708,6 +1836,7 @@ int main() {
                 toastUntil = SDL_GetTicks() + 3000;
             } else {
                 toastMessage.clear();
+                toastSuccess = false;
                 toastUntil = 0;
             }
         }
@@ -1715,6 +1844,11 @@ int main() {
                      networkStatus, battery,
                      sidebarFocus, notice, createdConfig, configError);
         uiState.toastMessage = toastMessage;
+        uiState.toastSuccess = toastSuccess;
+        uiState.webSetupActive = phoneServer.active();
+        uiState.webSetupUrl = phoneServer.url();
+        uiState.webSetupFingerprint = phoneServer.fingerprint();
+        uiState.webSetupStatus = phoneServer.status();
         uiState.loading = loading;
         uiState.modalTitle = modalTitle;
         uiState.modalBody = modalBody;
@@ -1762,8 +1896,29 @@ int main() {
                 nextAnalogRepeat = now;
             }
 
-            if (!modalTitle.empty()) {
-                if (deleteConfirmation && (buttons & HidNpadButton_A) != 0) {
+            if (phoneServer.active()) {
+                if ((buttons & HidNpadButton_B) != 0) {
+                    phoneServer.stop();
+                    sounds.playBack();
+                } else if ((buttons & HidNpadButton_Plus) != 0) {
+                    phoneServer.stop();
+                    running = false;
+                }
+            } else if (!modalTitle.empty()) {
+                if (cleanupConfirmation &&
+                    (buttons & HidNpadButton_A) != 0) {
+                    confirmEmergencyCleanup(false);
+                } else if (cleanupConfirmation &&
+                           (buttons & HidNpadButton_X) != 0) {
+                    confirmEmergencyCleanup(true);
+                } else if (cleanupConfirmation &&
+                           (buttons & HidNpadButton_B) != 0) {
+                    modalTitle.clear();
+                    modalBody.clear();
+                    cleanupConfirmation = false;
+                    sounds.playBack();
+                } else if (!cleanupConfirmation && deleteConfirmation &&
+                           (buttons & HidNpadButton_A) != 0) {
                     sounds.playConfirm();
                     deleteSelectedPatch();
                 } else if ((buttons & HidNpadButton_B) != 0) {
@@ -1834,7 +1989,11 @@ int main() {
                     changePage(nextPage);
                 }
 
-                if ((buttons & HidNpadButton_Plus) != 0) {
+                if ((buttons & HidNpadButton_ZR) != 0 &&
+                    !cleanupConfirmation) {
+                    sounds.playConfirm();
+                    requestEmergencyCleanup();
+                } else if ((buttons & HidNpadButton_Plus) != 0) {
                     running = false;
                 } else if ((buttons & HidNpadButton_B) != 0) {
                     sounds.playBack();

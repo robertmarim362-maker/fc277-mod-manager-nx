@@ -1,14 +1,18 @@
 #include "patch_exporter.hpp"
 
+#include <algorithm>
 #include <cerrno>
 #include <cctype>
 #include <cstdio>
+#include <dirent.h>
 #include <fstream>
 #include <iomanip>
 #include <iterator>
 #include <sstream>
 #include <sys/stat.h>
+#include <unistd.h>
 #include <utility>
+#include <vector>
 
 namespace patch_exporter {
 namespace {
@@ -242,6 +246,171 @@ bool existsOrError(const std::string& path, bool& exists) {
         return true;
     }
     return false;
+}
+
+bool isSafeManifestPath(const std::string& path) {
+    if (path.empty() || path.front() == '/' ||
+        path.find('\\') != std::string::npos ||
+        path.find(':') != std::string::npos ||
+        path.find('\0') != std::string::npos) {
+        return false;
+    }
+    std::size_t start = 0;
+    while (start <= path.size()) {
+        const std::size_t end = path.find('/', start);
+        const std::string component = path.substr(
+            start, end == std::string::npos ? std::string::npos : end - start);
+        if (component.empty() || component == "." || component == "..") {
+            return false;
+        }
+        if (end == std::string::npos) {
+            break;
+        }
+        start = end + 1;
+    }
+    return true;
+}
+
+bool isSafeDirectoryChain(const std::string& path) {
+    constexpr char kSdRoot[] = "sdmc:/";
+    if (path.compare(0, sizeof(kSdRoot) - 1, kSdRoot) != 0) {
+        return false;
+    }
+    std::string current(kSdRoot);
+    std::size_t start = sizeof(kSdRoot) - 1;
+    while (start < path.size()) {
+        const std::size_t end = path.find('/', start);
+        const std::string component = path.substr(
+            start, end == std::string::npos ? std::string::npos : end - start);
+        if (component.empty() || component == "." || component == "..") {
+            return false;
+        }
+        if (current.back() != '/') {
+            current.push_back('/');
+        }
+        current += component;
+        struct stat status {};
+        if (lstat(current.c_str(), &status) != 0) {
+            return errno == ENOENT;
+        }
+        if (!S_ISDIR(status.st_mode) || S_ISLNK(status.st_mode)) {
+            return false;
+        }
+        if (end == std::string::npos) {
+            break;
+        }
+        start = end + 1;
+    }
+    return true;
+}
+
+bool removeEmptyDirectory(const std::string& path) {
+    if (!isSafeDirectoryChain(path)) {
+        return false;
+    }
+    if (rmdir(path.c_str()) == 0 || errno == ENOENT ||
+        errno == ENOTEMPTY || errno == EEXIST) {
+        return true;
+    }
+    return false;
+}
+
+bool removeManifestFile(const std::string& root,
+                        const std::string& relativePath) {
+    if (!isSafeManifestPath(relativePath) ||
+        !isSafeDirectoryChain(root)) {
+        return false;
+    }
+    struct stat status {};
+    if (lstat(root.c_str(), &status) != 0) {
+        return errno == ENOENT;
+    }
+    if (!S_ISDIR(status.st_mode) || S_ISLNK(status.st_mode)) {
+        return false;
+    }
+
+    std::string current = root;
+    std::size_t start = 0;
+    while (true) {
+        const std::size_t end = relativePath.find('/', start);
+        const std::string component = relativePath.substr(
+            start, end == std::string::npos ? std::string::npos : end - start);
+        current += "/" + component;
+        if (lstat(current.c_str(), &status) != 0) {
+            return errno == ENOENT;
+        }
+        if (end == std::string::npos) {
+            if (!S_ISREG(status.st_mode) && !S_ISLNK(status.st_mode)) {
+                return false;
+            }
+            return std::remove(current.c_str()) == 0 || errno == ENOENT;
+        }
+        if (!S_ISDIR(status.st_mode) || S_ISLNK(status.st_mode)) {
+            return false;
+        }
+        start = end + 1;
+    }
+}
+
+bool cleanSavedPatchFiles(std::string& error) {
+    const std::string directory = "sdmc:/switch/FC27-Gemini-Patcher/patches";
+    if (!isSafeDirectoryChain(directory)) {
+        error = "A pasta de patches contem um diretorio nao seguro.";
+        return false;
+    }
+    struct stat directoryStatus {};
+    if (lstat(directory.c_str(), &directoryStatus) == 0) {
+        if (!S_ISDIR(directoryStatus.st_mode) ||
+            S_ISLNK(directoryStatus.st_mode)) {
+            error = "A pasta de patches nao e um diretorio seguro.";
+            return false;
+        }
+    } else if (errno != ENOENT) {
+        error = "Nao foi possivel verificar a pasta de patches.";
+        return false;
+    }
+    DIR* entries = opendir(directory.c_str());
+    if (entries == nullptr && errno != ENOENT) {
+        error = "Nao foi possivel abrir a biblioteca de patches.";
+        return false;
+    }
+    bool success = true;
+    if (entries != nullptr) {
+        dirent* entry = nullptr;
+        while ((entry = readdir(entries)) != nullptr) {
+            const std::string filename(entry->d_name);
+            if (filename.size() < 5 ||
+                filename.compare(filename.size() - 5, 5, ".json") != 0) {
+                continue;
+            }
+            const std::string path = directory + "/" + filename;
+            struct stat status {};
+            if (stat(path.c_str(), &status) != 0) {
+                if (errno != ENOENT) {
+                    success = false;
+                }
+                continue;
+            }
+            if (!S_ISREG(status.st_mode)) {
+                continue;
+            }
+            if (std::remove(path.c_str()) != 0 && errno != ENOENT) {
+                success = false;
+            }
+        }
+        if (closedir(entries) != 0) {
+            success = false;
+        }
+    }
+    const std::string lastPatch =
+        "sdmc:/switch/FC27-Gemini-Patcher/last_patch.json";
+    if (std::remove(lastPatch.c_str()) != 0 && errno != ENOENT) {
+        success = false;
+    }
+    if (!success) {
+        error = "Limpeza parcial: um ou mais patches salvos nao puderam ser removidos.";
+    }
+    return success;
 }
 
 }  // namespace
@@ -480,6 +649,90 @@ bool deactivatePatchFiles(const std::string& titleId, std::string& error) {
         }
     }
     return true;
+}
+
+bool cleanAllInjectedMods(const std::string& titleId, bool clearSavedPatches,
+                          std::string& error) {
+    error.clear();
+    if (!validTitleId(titleId)) {
+        error = "Title ID invalido: use exatamente 16 caracteres hexadecimais.";
+        return false;
+    }
+
+    const std::string root = getRomfsDirectory(titleId);
+    const std::string contents = root.substr(0, root.size() - 6);
+    const std::string manifestPath = root + "/ai_patch_manifest.json";
+    bool hasManifest = false;
+    if (!existsOrError(manifestPath, hasManifest)) {
+        error = "Nao foi possivel verificar o manifesto do LayeredFS.";
+        return false;
+    }
+
+    bool success = true;
+    std::vector<std::string> files = {
+        "data/fifarna/lua/assets/ai_squad_overrides.lua",
+        "data/locale/ai_patch_strings.txt",
+        "locale.ini",
+        "ai_patch_manifest.json"
+    };
+    if (hasManifest) {
+        Value manifest;
+        if (readManifest(manifestPath, manifest)) {
+            const Value* listedFiles = manifest.find("files");
+            if (listedFiles != nullptr && listedFiles->isArray()) {
+                for (const Value& file : listedFiles->asArray()) {
+                    if (!file.isString() ||
+                        !isSafeManifestPath(file.asString())) {
+                        continue;
+                    }
+                    if (std::find(files.begin(), files.end(), file.asString()) ==
+                        files.end()) {
+                        files.push_back(file.asString());
+                    }
+                }
+            }
+        } else {
+            error = "Manifesto invalido; removidos os caminhos conhecidos do app.";
+            success = false;
+        }
+    }
+
+    for (const std::string& relativePath : files) {
+        if (!removeManifestFile(root, relativePath)) {
+            success = false;
+        }
+    }
+
+    const std::string directories[] = {
+        root + "/data/fifarna/lua/assets",
+        root + "/data/fifarna/lua",
+        root + "/data/fifarna",
+        root + "/data/locale",
+        root + "/data",
+        root,
+        contents
+    };
+    for (const std::string& directory : directories) {
+        if (!removeEmptyDirectory(directory)) {
+            success = false;
+        }
+    }
+
+    if (clearSavedPatches) {
+        std::string libraryError;
+        if (!cleanSavedPatchFiles(libraryError)) {
+            if (!error.empty()) {
+                error += "\n";
+            }
+            error += libraryError;
+            success = false;
+        }
+    }
+
+    if (!success && error.empty()) {
+        error = "A limpeza encontrou arquivos que nao puderam ser removidos.";
+    }
+    return success;
 }
 
 }  // namespace patch_exporter

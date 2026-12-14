@@ -12,6 +12,8 @@ bool exportPatchFiles(const json_parser::Value& patch,
                       const std::string& titleId,
                       std::string& error);
 bool deactivatePatchFiles(const std::string& titleId, std::string& error);
+bool cleanAllInjectedMods(const std::string& titleId, bool clearSavedPatches,
+                          std::string& error);
 std::string getRomfsDirectory(const std::string& titleId);
 
 }  // namespace patch_exporter

@@ -21,6 +21,7 @@ struct Card {
     std::string title;
     std::string description;
     std::string badge;
+    bool danger = false;
 };
 
 struct State {
@@ -38,6 +39,11 @@ struct State {
     std::string footer;
     std::string notice;
     std::string toastMessage;
+    bool toastSuccess = false;
+    bool webSetupActive = false;
+    std::string webSetupUrl;
+    std::string webSetupFingerprint;
+    std::string webSetupStatus;
     std::vector<Card> cards;
     std::size_t selectedCard = 0;
     bool sidebarFocus = false;
