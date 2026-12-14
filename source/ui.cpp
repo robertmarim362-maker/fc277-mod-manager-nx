@@ -13,9 +13,8 @@ namespace {
 constexpr int kScreenWidth = 1280;
 constexpr int kScreenHeight = 720;
 constexpr int kHeaderHeight = 60;
-constexpr int kSidebarWidth = 290;
+constexpr int kSidebarWidth = 310;
 constexpr int kFooterHeight = 48;
-constexpr int kContentTop = kHeaderHeight;
 constexpr int kContentBottom = kScreenHeight - kFooterHeight;
 
 const SDL_Color kBackground{15, 18, 24, 255};
@@ -40,6 +39,7 @@ const char* pageName(Page page) {
         case Page::Presets: return "Presets Rapidos";
         case Page::Library: return "Patches Salvos";
         case Page::Settings: return "Configuracoes";
+        case Page::GamePicker: return "Selecionar jogo";
     }
     return "";
 }
@@ -109,7 +109,10 @@ bool Interface::initialize(std::string& error) {
     titleFont_ = openSharedFont(26);
     bodyFont_ = openSharedFont(20);
     captionFont_ = openSharedFont(16);
-    if (titleFont_ == nullptr || bodyFont_ == nullptr || captionFont_ == nullptr) {
+    sidebarFont_ = openSharedFont(14);
+    footerFont_ = openSharedFont(15);
+    if (titleFont_ == nullptr || bodyFont_ == nullptr || captionFont_ == nullptr ||
+        sidebarFont_ == nullptr || footerFont_ == nullptr) {
         error = std::string("Nao foi possivel abrir a fonte compartilhada: ") +
                 TTF_GetError();
         shutdown();
@@ -219,6 +222,93 @@ void Interface::drawWrapped(const std::string& text, int x, int y, int maxWidth,
     }
 }
 
+void renderTextEllipsized(SDL_Renderer* renderer, TTF_Font* font,
+                          const std::string& text, int x, int y,
+                          int maxWidth, SDL_Color color) {
+    if (renderer == nullptr || font == nullptr || text.empty() || maxWidth <= 0) {
+        return;
+    }
+
+    std::string visible = text;
+    int width = 0;
+    if (TTF_SizeUTF8(font, visible.c_str(), &width, nullptr) != 0) {
+        return;
+    }
+    if (width > maxWidth) {
+        constexpr char kEllipsis[] = "...";
+        int ellipsisWidth = 0;
+        if (TTF_SizeUTF8(font, kEllipsis, &ellipsisWidth, nullptr) != 0 ||
+            ellipsisWidth > maxWidth) {
+            return;
+        }
+        visible.clear();
+        std::size_t offset = 0;
+        while (offset < text.size()) {
+            const unsigned char first =
+                static_cast<unsigned char>(text[offset]);
+            std::size_t length = 1;
+            if ((first & 0xE0) == 0xC0) {
+                length = 2;
+            } else if ((first & 0xF0) == 0xE0) {
+                length = 3;
+            } else if ((first & 0xF8) == 0xF0) {
+                length = 4;
+            }
+            if (offset + length > text.size()) {
+                length = 1;
+            }
+            const std::string candidate =
+                text.substr(0, offset + length) + kEllipsis;
+            int candidateWidth = 0;
+            if (TTF_SizeUTF8(font, candidate.c_str(), &candidateWidth, nullptr) != 0 ||
+                candidateWidth > maxWidth) {
+                break;
+            }
+            visible = candidate;
+            offset += length;
+        }
+    }
+
+    const std::string key = cacheKey(visible, font, color);
+    SDL_Texture* texture = nullptr;
+    const auto cached = gTextCache.find(key);
+    if (cached != gTextCache.end()) {
+        texture = cached->second;
+    } else {
+        SDL_Surface* surface =
+            TTF_RenderUTF8_Blended(font, visible.c_str(), color);
+        if (surface == nullptr) {
+            return;
+        }
+        texture = SDL_CreateTextureFromSurface(renderer, surface);
+        const int textureWidth = surface->w;
+        const int textureHeight = surface->h;
+        SDL_FreeSurface(surface);
+        if (texture == nullptr) {
+            return;
+        }
+        SDL_SetTextureBlendMode(texture, SDL_BLENDMODE_BLEND);
+        if (gTextCache.size() >= 512) {
+            for (auto& item : gTextCache) {
+                SDL_DestroyTexture(item.second);
+            }
+            gTextCache.clear();
+        }
+        gTextCache.emplace(key, texture);
+        const SDL_Rect destination{x, y, std::min(textureWidth, maxWidth),
+                                   textureHeight};
+        SDL_RenderCopy(renderer, texture, nullptr, &destination);
+        return;
+    }
+
+    int textureWidth = 0;
+    int textureHeight = 0;
+    SDL_QueryTexture(texture, nullptr, nullptr, &textureWidth, &textureHeight);
+    const SDL_Rect destination{x, y, std::min(textureWidth, maxWidth),
+                               textureHeight};
+    SDL_RenderCopy(renderer, texture, nullptr, &destination);
+}
+
 void Interface::render(const State& state) {
     if (renderer_ == nullptr) {
         return;
@@ -227,25 +317,31 @@ void Interface::render(const State& state) {
     fillRect(0, 0, kScreenWidth, kScreenHeight, kBackground);
     fillRect(0, 0, kScreenWidth, kHeaderHeight, kHeader);
     fillRect(0, 0, 8, kHeaderHeight, kOrange);
-    drawText("FC27 GEMINI PATCHER", 28, 12, titleFont_, kWhite);
-    drawText("Gerador de Mods com IA", 30, 38, captionFont_, kMuted);
+    renderTextEllipsized(renderer_, titleFont_, "FC27 GEMINI PATCHER",
+                         20, 7, 330, kWhite);
+    renderTextEllipsized(renderer_, captionFont_, "Gerador de Mods com IA",
+                         22, 36, 328, kMuted);
 
-    int statusX = 510;
     const SDL_Color wifiColor = state.wifiOnline ? kGreen : kRed;
-    fillRect(statusX, 25, 10, 10, wifiColor);
-    drawText(state.wifiStatus, statusX + 18, 19, captionFont_, wifiColor);
-    statusX += 135;
+    fillRect(370, 25, 10, 10, wifiColor);
+    renderTextEllipsized(renderer_, captionFont_, state.wifiStatus,
+                         388, 19, 140, wifiColor);
     const SDL_Color apiColor = state.apiConfigured ? kGreen : kOrange;
-    fillRect(statusX, 25, 10, 10, apiColor);
-    drawText(state.apiConfigured ? "API CONFIGURADA" : "API PENDENTE",
-             statusX + 18, 19, captionFont_, apiColor);
-    statusX += 175;
-    drawText("TITLE ID", statusX, 13, captionFont_, kMuted);
-    drawText(state.titleId, statusX, 34, captionFont_, kWhite);
-    statusX += 175;
-    drawText("BATERIA", statusX, 13, captionFont_, kMuted);
-    drawText(state.battery.empty() ? "--" : state.battery,
-             statusX, 34, captionFont_, kWhite);
+    fillRect(545, 25, 10, 10, apiColor);
+    renderTextEllipsized(renderer_, captionFont_,
+                         state.apiConfigured ? "API CONFIGURADA" : "API PENDENTE",
+                         563, 19, 162, apiColor);
+    renderTextEllipsized(renderer_, captionFont_, "JOGO / TITLE ID",
+                         740, 7, 330, kMuted);
+    const std::string gameTitle = state.detectedGameName.empty()
+        ? state.titleId : state.detectedGameName + " | " + state.titleId;
+    renderTextEllipsized(renderer_, captionFont_, gameTitle,
+                         740, 31, 330, kWhite);
+    renderTextEllipsized(renderer_, captionFont_, "BATERIA",
+                         1095, 7, 165, kMuted);
+    renderTextEllipsized(renderer_, captionFont_,
+                         state.battery.empty() ? "--" : state.battery,
+                         1095, 31, 165, kWhite);
 
     fillRect(0, kHeaderHeight, kSidebarWidth, kContentBottom - kHeaderHeight,
              kSidebar);
@@ -257,14 +353,15 @@ void Interface::render(const State& state) {
         "Rede, jogo e certificados"
     };
     for (std::size_t index = 0; index < 4; ++index) {
-        const int y = 96 + static_cast<int>(index) * 92;
-        const bool selected = pages[index] == state.page;
-        fillRect(16, y, 258, 76, selected ? kCardSelected : kSidebar);
+        const int y = 88 + static_cast<int>(index) * 92;
+        const bool selected = pages[index] == state.page ||
+            (state.page == Page::GamePicker && pages[index] == Page::Settings);
+        fillRect(16, y, 278, 76, selected ? kCardSelected : kSidebar);
         if (selected) {
             fillRect(16, y, 4, 76, kOrange);
             if (state.sidebarFocus) {
                 SDL_SetRenderDrawColor(renderer_, 245, 247, 250, 210);
-                const SDL_Rect outline{16, y, 258, 76};
+                const SDL_Rect outline{16, y, 278, 76};
                 SDL_RenderDrawRect(renderer_, &outline);
             }
             fillRect(26, y + 16, 40, 40, kOrange);
@@ -272,32 +369,44 @@ void Interface::render(const State& state) {
             fillRect(26, y + 16, 40, 40, kPanel);
         }
         drawText(std::to_string(index + 1), 41, y + 24, bodyFont_, kWhite);
-        drawText(pageName(pages[index]), 78, y + 14, bodyFont_,
-                 selected ? kWhite : kMuted);
-        drawText(descriptions[index], 78, y + 43, captionFont_, kMuted);
+        renderTextEllipsized(renderer_, bodyFont_, pageName(pages[index]),
+                             78, y + 10, 205, selected ? kWhite : kMuted);
+        renderTextEllipsized(renderer_, sidebarFont_, descriptions[index],
+                             78, y + 43, 215, kMuted);
     }
-    fillRect(20, 485, 250, 1, SDL_Color{51, 57, 68, 255});
-    drawText("PATCH ATIVO", 28, 505, captionFont_, kMuted);
-    drawWrapped(state.activePatch.empty() ? "Nenhum" : state.activePatch,
-                28, 530, 230, 2, captionFont_, kOrange);
-    drawText("LayeredFS", 28, 592, captionFont_, kBlue);
-    drawText("Atmosphere / contents", 28, 614, captionFont_, kMuted);
+    fillRect(20, 472, 270, 1, SDL_Color{51, 57, 68, 255});
+    drawText("PATCH ATIVO", 28, 490, captionFont_, kMuted);
+    renderTextEllipsized(renderer_, captionFont_,
+                         state.activePatch.empty() ? "Nenhum" : state.activePatch,
+                         28, 516, 255, kOrange);
+    drawText("LayeredFS", 28, 565, captionFont_, kBlue);
+    renderTextEllipsized(renderer_, sidebarFont_, "Atmosphere / contents",
+                         28, 592, 260, kMuted);
 
     const int contentX = kSidebarWidth;
     const int contentWidth = kScreenWidth - kSidebarWidth;
     fillRect(contentX, kContentBottom, contentWidth, kFooterHeight, kFooter);
-    drawText(state.pageTitle, 326, 90, titleFont_, kWhite);
-    drawText(state.pageDescription, 328, 124, bodyFont_, kMuted);
-    drawText(state.countLabel.empty()
-                 ? std::to_string(state.cards.size()) + " ITENS"
-                 : state.countLabel,
-             1122, 101, captionFont_, kBlue);
+    if (!state.toastMessage.empty()) {
+        fillRect(330, 66, 930, 30, SDL_Color{43, 52, 62, 255});
+        fillRect(330, 66, 4, 30, kOrange);
+        renderTextEllipsized(renderer_, captionFont_, state.toastMessage,
+                             344, 71, 900, kWhite);
+    }
+    renderTextEllipsized(renderer_, titleFont_, state.pageTitle,
+                         330, 105, 690, kWhite);
+    renderTextEllipsized(renderer_, captionFont_, state.pageDescription,
+                         332, 140, 700, kMuted);
+    renderTextEllipsized(renderer_, captionFont_,
+                         state.countLabel.empty()
+                             ? std::to_string(state.cards.size()) + " ITENS"
+                             : state.countLabel,
+                         1082, 111, 178, kBlue);
 
-    const int cardX = 320;
-    const int cardY = 166;
+    const int cardX = 330;
+    const int cardY = 180;
     const int cardWidth = 930;
-    const int cardHeight = 94;
-    const int cardGap = 11;
+    const int cardHeight = 92;
+    const int cardGap = 10;
     const std::size_t visibleCards = std::min<std::size_t>(
         state.cards.size(), static_cast<std::size_t>((kContentBottom - cardY - 12) /
                                                      (cardHeight + cardGap)));
@@ -319,10 +428,12 @@ void Interface::render(const State& state) {
                 SDL_RenderDrawRect(renderer_, &outline);
             }
         }
-        drawText(state.cards[index].title, cardX + 22, y + 14,
-                 bodyFont_, selected ? kWhite : kMuted);
-        drawWrapped(state.cards[index].description, cardX + 22, y + 48,
-                    cardWidth - 250, 2, captionFont_, kMuted);
+        renderTextEllipsized(renderer_, bodyFont_, state.cards[index].title,
+                             cardX + 22, y + 12, cardWidth - 200,
+                             selected ? kWhite : kMuted);
+        renderTextEllipsized(renderer_, captionFont_,
+                             state.cards[index].description,
+                             cardX + 22, y + 50, cardWidth - 200, kMuted);
         const std::string& badge = state.cards[index].badge;
         SDL_Color badgeColor = kBlue;
         if (badge == "ATIVO NO JOGO") {
@@ -331,21 +442,24 @@ void Interface::render(const State& state) {
             badgeColor = kOrange;
         }
         fillRect(cardX + cardWidth - 174, y + 31, 154, 30, SDL_Color{39, 49, 61, 255});
-        drawText(badge, cardX + cardWidth - 163, y + 38, captionFont_, badgeColor);
+        renderTextEllipsized(renderer_, captionFont_, badge,
+                             cardX + cardWidth - 163, y + 37, 136, badgeColor);
     }
     if (state.cards.empty()) {
         drawText("Nenhum item para exibir.", cardX + 24, cardY + 28,
                  bodyFont_, kMuted);
     }
     if (!state.notice.empty()) {
-        fillRect(320, kContentBottom - 37, 930, 27, SDL_Color{33, 39, 49, 255});
-        drawText(state.notice, 332, kContentBottom - 33, captionFont_, kOrange);
+        fillRect(330, kContentBottom - 37, 930, 27, SDL_Color{33, 39, 49, 255});
+        renderTextEllipsized(renderer_, captionFont_, state.notice,
+                             342, kContentBottom - 33, 900, kOrange);
     }
 
     fillRect(0, kScreenHeight - kFooterHeight, kScreenWidth, kFooterHeight, kFooter);
     fillRect(0, kScreenHeight - kFooterHeight, kScreenWidth, 1,
              SDL_Color{46, 51, 61, 255});
-    drawText(state.footer, 28, kScreenHeight - 33, captionFont_, kWhite);
+    renderTextEllipsized(renderer_, footerFont_, state.footer,
+                         28, kScreenHeight - 32, 1224, kWhite);
 
     if (state.loading || !state.modalTitle.empty()) {
         fillRect(0, 0, kScreenWidth, kScreenHeight, SDL_Color{0, 0, 0, 176});
@@ -400,6 +514,14 @@ void Interface::shutdown() {
     if (captionFont_ != nullptr) {
         TTF_CloseFont(captionFont_);
         captionFont_ = nullptr;
+    }
+    if (sidebarFont_ != nullptr) {
+        TTF_CloseFont(sidebarFont_);
+        sidebarFont_ = nullptr;
+    }
+    if (footerFont_ != nullptr) {
+        TTF_CloseFont(footerFont_);
+        footerFont_ = nullptr;
     }
     if (renderer_ != nullptr) {
         SDL_DestroyRenderer(renderer_);

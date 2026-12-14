@@ -27,14 +27,28 @@ gerenciador de arquivos do console:
 {
   "api_key": "SUA_CHAVE_DO_GOOGLE_AI_STUDIO",
   "title_id": "0100000000000000",
-  "model": "gemini-2.5-flash"
+  "model": "gemini-2.5-flash",
+  "detected_game_name": "",
+  "sound_enabled": true
 }
 ```
 
 Crie uma chave no Google AI Studio e mantenha-a privada. Troque `title_id` pelo
-Title ID da versão do EA Sports FC 27 instalada no console (16 caracteres
-hexadecimais). O valor inicial é apenas um exemplo, não uma identificação
-confirmada do jogo.
+Title ID da versão do EA Sports FC instalada no console (16 caracteres
+hexadecimais). Na inicialização, o aplicativo tenta reconhecer FC 27, 26, 25 e
+24 entre os jogos instalados e seleciona a versão mais recente encontrada se o
+Title ID ainda estiver vazio ou no valor de exemplo. A detecção requer acesso ao
+serviço `ns`; no modo Applet ela pode não estar disponível. Nesse caso, abra
+**Configuracoes > Jogo / Title ID** para escolher um aplicativo instalado ou
+digitar o ID manualmente.
+
+Também é possível configurar a chave pelo teclado nativo em
+**Configuracoes > Chave da API Gemini**. Para importá-la automaticamente, copie
+a chave para `sdmc:/key.txt` ou
+`sdmc:/switch/FC27-Gemini-Patcher/key.txt`; espaços e quebras de linha são
+removidos e o arquivo é apagado após a gravação bem-sucedida no `config.json`.
+O formato validado é uma chave Google que começa com `AIza`. A configuração
+**Sons da Interface** ativa ou desativa os efeitos sintetizados pelo aplicativo.
 
 O cliente usa HTTPS com validação de certificado habilitada. Se o console ou a
 versão de `switch-curl` não tiver uma cadeia de certificados confiável, a
@@ -59,8 +73,13 @@ seleciona abas e cartões.
 - **Patches Salvos:** **A** ativa o patch selecionado, **X** desativa os arquivos
   gerados pelo aplicativo, **Y** abre seus detalhes e **Minus** exclui o JSON da
   biblioteca. A exclusão não remove arquivos já ativos.
-- **Configuracoes:** **A** no cartão Title ID abre o teclado; os outros cartões
-  mostram o status da chave, testam a conexão HTTPS ou informam o bundle CA.
+- **Configuracoes:** selecione **Jogo / Title ID** para escolher um jogo
+  encontrado ou informar o ID pelo teclado; **Chave da API Gemini** abre o
+  teclado e salva a chave; **Sons da Interface** alterna os efeitos; os outros
+  cartões testam a conexão HTTPS ou mostram o estado do bundle CA.
+- Ao reconhecer um jogo, salvar a chave ou aplicar/desativar um patch, a
+  interface mostra um aviso temporário. Os sons são gerados em memória com SDL2,
+  sem arquivos de áudio externos.
 - **B** abre o relatório do último patch e fecha relatórios/modais; use Cima/Baixo
   para percorrer o texto.
 - **Esquerda/Direita** alterna o foco entre barra lateral e conteúdo; **L/R**
