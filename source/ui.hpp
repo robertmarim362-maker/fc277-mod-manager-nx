@@ -13,7 +13,8 @@ enum class Page {
     Generate,
     Presets,
     Library,
-    Settings
+    Settings,
+    GamePicker
 };
 
 struct Card {
@@ -28,6 +29,7 @@ struct State {
     bool wifiOnline = false;
     bool apiConfigured = false;
     std::string titleId;
+    std::string detectedGameName;
     std::string battery;
     std::string activePatch;
     std::string pageTitle;
@@ -35,6 +37,7 @@ struct State {
     std::string countLabel;
     std::string footer;
     std::string notice;
+    std::string toastMessage;
     std::vector<Card> cards;
     std::size_t selectedCard = 0;
     bool sidebarFocus = false;
@@ -43,6 +46,10 @@ struct State {
     std::string modalBody;
     std::size_t modalScroll = 0;
 };
+
+void renderTextEllipsized(SDL_Renderer* renderer, TTF_Font* font,
+                          const std::string& text, int x, int y,
+                          int maxWidth, SDL_Color color);
 
 class Interface {
 public:
@@ -62,6 +69,8 @@ private:
     TTF_Font* titleFont_ = nullptr;
     TTF_Font* bodyFont_ = nullptr;
     TTF_Font* captionFont_ = nullptr;
+    TTF_Font* sidebarFont_ = nullptr;
+    TTF_Font* footerFont_ = nullptr;
     bool sdlReady_ = false;
     bool ttfReady_ = false;
     bool plReady_ = false;

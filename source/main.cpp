@@ -3,6 +3,7 @@
 #include "json_parser.hpp"
 #include "patch_exporter.hpp"
 #include "ui.hpp"
+#include "ui_sound.hpp"
 
 #include <curl/curl.h>
 
@@ -10,12 +11,16 @@
 #include <atomic>
 #include <cerrno>
 #include <cctype>
+#include <cinttypes>
 #include <cstdio>
+#include <cstring>
 #include <ctime>
 #include <dirent.h>
 #include <fcntl.h>
 #include <fstream>
 #include <iterator>
+#include <memory>
+#include <new>
 #include <string>
 #include <sys/stat.h>
 #include <thread>
@@ -89,6 +94,13 @@ struct AppConfig {
     std::string apiKey = kDefaultApiKey;
     std::string titleId = kDefaultTitleId;
     std::string model = kDefaultModel;
+    std::string detectedGameName;
+    bool soundEnabled = true;
+};
+
+struct InstalledGame {
+    std::string name;
+    std::string titleId;
 };
 
 struct HttpResponse {
@@ -247,6 +259,8 @@ bool loadConfig(AppConfig& config, std::string& error, bool& created) {
         defaults["api_key"] = kDefaultApiKey;
         defaults["title_id"] = kDefaultTitleId;
         defaults["model"] = kDefaultModel;
+        defaults["detected_game_name"] = "";
+        defaults["sound_enabled"] = true;
         if (!writeJsonFile(kConfigPath, Value(std::move(defaults)))) {
             error = "Nao foi possivel criar config.json no SD.";
             return false;
@@ -266,6 +280,10 @@ bool loadConfig(AppConfig& config, std::string& error, bool& created) {
     config.apiKey = getString(contents, "api_key", kDefaultApiKey);
     config.titleId = getString(contents, "title_id", kDefaultTitleId);
     config.model = getString(contents, "model", kDefaultModel);
+    config.detectedGameName = getString(contents, "detected_game_name");
+    const Value* soundEnabled = getMember(contents, "sound_enabled");
+    config.soundEnabled = soundEnabled == nullptr || !soundEnabled->isBoolean()
+        ? true : soundEnabled->asBoolean();
     bool changed = false;
     if (getMember(contents, "api_key") == nullptr ||
         !getMember(contents, "api_key")->isString()) {
@@ -279,10 +297,24 @@ bool loadConfig(AppConfig& config, std::string& error, bool& created) {
         config.titleId = kDefaultTitleId;
         changed = true;
     }
+    if (config.titleId.empty()) {
+        config.titleId = kDefaultTitleId;
+        contents["title_id"] = kDefaultTitleId;
+        changed = true;
+    }
     if (getMember(contents, "model") == nullptr ||
         !getMember(contents, "model")->isString()) {
         contents["model"] = kDefaultModel;
         config.model = kDefaultModel;
+        changed = true;
+    }
+    if (getMember(contents, "detected_game_name") == nullptr ||
+        !getMember(contents, "detected_game_name")->isString()) {
+        contents["detected_game_name"] = config.detectedGameName;
+        changed = true;
+    }
+    if (soundEnabled == nullptr || !soundEnabled->isBoolean()) {
+        contents["sound_enabled"] = true;
         changed = true;
     }
     if (changed && !writeJsonFile(kConfigPath, contents)) {
@@ -305,6 +337,8 @@ bool saveConfig(const AppConfig& config, std::string& error) {
     contents["api_key"] = config.apiKey;
     contents["title_id"] = config.titleId;
     contents["model"] = config.model;
+    contents["detected_game_name"] = config.detectedGameName;
+    contents["sound_enabled"] = config.soundEnabled;
     if (!writeJsonFile(kConfigPath, Value(std::move(contents)))) {
         error = "Nao foi possivel salvar config.json.";
         return false;
@@ -319,6 +353,149 @@ std::string trim(const std::string& text) {
     }
     const std::size_t last = text.find_last_not_of(" \t\r\n");
     return text.substr(first, last - first + 1);
+}
+
+bool isValidApiKey(const std::string& key) {
+    return key.size() >= 20 && key.size() <= 256 &&
+           key.compare(0, 4, "AIza") == 0;
+}
+
+std::string normalizeApiKey(const std::string& input) {
+    std::string key;
+    key.reserve(input.size());
+    for (unsigned char character : input) {
+        if (!std::isspace(character)) {
+            key.push_back(static_cast<char>(character));
+        }
+    }
+    return key;
+}
+
+bool importApiKey(AppConfig& config, std::string& message) {
+    const std::string candidates[] = {
+        "sdmc:/key.txt",
+        kAppDirectory + "/key.txt"
+    };
+    for (const std::string& path : candidates) {
+        std::string contents;
+        if (!readTextFile(path, contents)) {
+            continue;
+        }
+        const std::string imported = normalizeApiKey(contents);
+        if (!isValidApiKey(imported)) {
+            continue;
+        }
+        const AppConfig previous = config;
+        config.apiKey = imported;
+        std::string saveError;
+        if (!saveConfig(config, saveError)) {
+            config = previous;
+            message = saveError;
+            return false;
+        }
+        if (std::remove(path.c_str()) != 0 && errno != ENOENT) {
+            message = "API Key salva, mas nao foi possivel remover " + path + ".";
+            return false;
+        }
+        message = "API Key importada automaticamente!";
+        return true;
+    }
+    return false;
+}
+
+bool scanInstalledGames(std::vector<InstalledGame>& games) {
+    games.clear();
+    constexpr s32 kPageSize = 64;
+    s32 offset = 0;
+    while (true) {
+        NsApplicationRecord records[kPageSize]{};
+        s32 entries = 0;
+        const Result result = nsListApplicationRecord(
+            records, kPageSize, offset, &entries);
+        if (R_FAILED(result)) {
+            return false;
+        }
+        if (entries <= 0) {
+            break;
+        }
+        for (s32 index = 0; index < entries; ++index) {
+            std::unique_ptr<NsApplicationControlData> control(
+                new (std::nothrow) NsApplicationControlData{});
+            if (!control) {
+                return false;
+            }
+            u64 actualSize = 0;
+            if (R_FAILED(nsGetApplicationControlData(
+                    NsApplicationControlSource_Storage,
+                    records[index].application_id, control.get(),
+                    sizeof(NsApplicationControlData), &actualSize)) ||
+                actualSize < sizeof(NacpStruct)) {
+                continue;
+            }
+            NacpLanguageEntry* language = nullptr;
+            if (R_FAILED(nacpGetLanguageEntry(&control->nacp, &language)) ||
+                language == nullptr) {
+                continue;
+            }
+            const std::size_t nameLength =
+                strnlen(language->name, sizeof(language->name));
+            if (nameLength == 0) {
+                continue;
+            }
+            char titleId[17] = {};
+            std::snprintf(titleId, sizeof(titleId), "%016" PRIX64,
+                          static_cast<uint64_t>(records[index].application_id));
+            games.push_back({std::string(language->name, nameLength), titleId});
+        }
+        offset += entries;
+        if (entries < kPageSize) {
+            break;
+        }
+    }
+    return true;
+}
+
+int fcGamePriority(const std::string& name) {
+    std::string upper = name;
+    std::transform(upper.begin(), upper.end(), upper.begin(),
+                   [](unsigned char character) {
+                       return static_cast<char>(std::toupper(character));
+                   });
+    const bool eaSportsFc = upper.find("EA SPORTS FC") != std::string::npos;
+    const bool fcTwentySeven =
+        upper.find("FC 27") != std::string::npos ||
+        name.find("FC™ 27") != std::string::npos ||
+        (eaSportsFc && upper.find("27") != std::string::npos);
+    const bool fcTwentySix =
+        upper.find("FC 26") != std::string::npos ||
+        name.find("FC™ 26") != std::string::npos ||
+        (eaSportsFc && upper.find("26") != std::string::npos);
+    const bool fcTwentyFive =
+        upper.find("FC 25") != std::string::npos ||
+        name.find("FC™ 25") != std::string::npos ||
+        (eaSportsFc && upper.find("25") != std::string::npos);
+    const bool fcTwentyFour =
+        upper.find("FC 24") != std::string::npos ||
+        name.find("FC™ 24") != std::string::npos ||
+        (eaSportsFc && upper.find("24") != std::string::npos);
+    if (fcTwentySeven) return 4;
+    if (fcTwentySix) return 3;
+    if (fcTwentyFive) return 2;
+    if (fcTwentyFour) return 1;
+    return 0;
+}
+
+std::size_t findBestFcGame(const std::vector<InstalledGame>& games) {
+    std::size_t best = games.size();
+    int bestPriority = 0;
+    for (std::size_t index = 0; index < games.size(); ++index) {
+        const int priority = fcGamePriority(games[index].name);
+        if (priority > bestPriority) {
+            best = index;
+            bestPriority = priority;
+        }
+    }
+    return best;
 }
 
 bool showKeyboard(const char* header, std::size_t maxLength, std::string& output) {
@@ -871,22 +1048,46 @@ bool testGeminiConnection(const AppConfig& config, std::string& message) {
     return true;
 }
 
-void configureTitleId(AppConfig& config, std::string& message) {
+bool configureTitleId(AppConfig& config, std::string& message) {
     std::string titleId;
     if (!showKeyboard("Digite o Title ID (16 digitos hex)", 16, titleId)) {
-        return;
+        return false;
     }
     if (!patch_exporter::validTitleId(titleId)) {
         message = "Title ID invalido. Sao necessarios 16 caracteres hexadecimais.";
-        return;
+        return false;
     }
     const std::string previous = config.titleId;
+    const std::string previousGame = config.detectedGameName;
     config.titleId = titleId;
+    config.detectedGameName.clear();
     if (!saveConfig(config, message)) {
         config.titleId = previous;
-        return;
+        config.detectedGameName = previousGame;
+        return false;
     }
     message = "Title ID salvo: " + config.titleId;
+    return true;
+}
+
+bool configureApiKey(AppConfig& config, std::string& message) {
+    std::string apiKey;
+    if (!showKeyboard("Digite ou cole a chave da API Gemini", 256, apiKey)) {
+        return false;
+    }
+    apiKey = normalizeApiKey(apiKey);
+    if (!isValidApiKey(apiKey)) {
+        message = "Chave invalida. A chave deve iniciar com AIza e ter ate 256 caracteres.";
+        return false;
+    }
+    const std::string previous = config.apiKey;
+    config.apiKey = apiKey;
+    if (!saveConfig(config, message)) {
+        config.apiKey = previous;
+        return false;
+    }
+    message = "API Key salva.";
+    return true;
 }
 
 std::string batteryStatus(bool psmReady) {
@@ -903,6 +1104,7 @@ std::string batteryStatus(bool psmReady) {
 void buildUiState(graphical_ui::State& state,
                   const AppConfig& config,
                   const std::vector<PatchEntry>& patches,
+                  const std::vector<InstalledGame>& games,
                   const std::string& activeName,
                   const std::string& networkStatus,
                   const std::string& battery,
@@ -912,8 +1114,9 @@ void buildUiState(graphical_ui::State& state,
                   const std::string& configError) {
     state.wifiStatus = networkStatus;
     state.wifiOnline = networkStatus == "Wi-Fi online" || networkStatus == "online";
-    state.apiConfigured = !config.apiKey.empty() && config.apiKey != kDefaultApiKey;
+    state.apiConfigured = isValidApiKey(config.apiKey);
     state.titleId = config.titleId;
+    state.detectedGameName = config.detectedGameName;
     state.battery = battery;
     state.activePatch = activeName;
     state.sidebarFocus = sidebarFocus;
@@ -976,12 +1179,20 @@ void buildUiState(graphical_ui::State& state,
         case graphical_ui::Page::Settings:
             state.pageTitle = "Configuracoes";
             state.pageDescription = "Identidade do jogo, API do Gemini e certificados HTTPS.";
-            state.cards.push_back({"Title ID do EA FC 27", config.titleId,
+            state.cards.push_back({"Jogo / Title ID",
+                                   (config.detectedGameName.empty()
+                                        ? "Jogo nao detectado"
+                                        : config.detectedGameName) +
+                                       " | " + config.titleId,
                                    patch_exporter::validTitleId(config.titleId)
                                        ? "CONFIGURADO" : "CONFIGURAR"});
             state.cards.push_back({"Chave da API Gemini",
-                                   maskApiKey(config.apiKey) + "  |  " + kConfigPath,
+                                   maskApiKey(config.apiKey) + "  |  Teclado / key.txt",
                                    state.apiConfigured ? "CONFIGURADA" : "PENDENTE"});
+            state.cards.push_back({"Sons da Interface",
+                                   config.soundEnabled ? "Efeitos sonoros ativados"
+                                                       : "Efeitos sonoros desativados",
+                                   config.soundEnabled ? "ATIVADO" : "DESATIVADO"});
             state.cards.push_back({"Testar conexao Gemini",
                                    "Verifica HTTPS, certificado raiz e acesso ao modelo " +
                                        config.model + ".",
@@ -992,7 +1203,25 @@ void buildUiState(graphical_ui::State& state,
             state.footer = sidebarFocus
                 ? "[A] Abrir aba   [Direita] Conteudo   [Cima/Baixo] Abas   [+] Sair"
                 : "[A] Abrir/editar   [Cima/Baixo] Navegar   [Esquerda] Abas   [B] Relatorio   [+] Sair";
-            state.countLabel = "4 OPCOES";
+            state.countLabel = "5 OPCOES";
+            break;
+        case graphical_ui::Page::GamePicker:
+            state.pageTitle = "Selecionar jogo instalado";
+            state.pageDescription = "Escolha um aplicativo instalado ou informe o Title ID manualmente.";
+            state.cards.push_back({"Digitar Title ID manualmente",
+                                   "Use o teclado do Switch para informar 16 digitos hexadecimais.",
+                                   "MANUAL"});
+            for (const InstalledGame& game : games) {
+                state.cards.push_back({game.name, game.titleId,
+                                       game.titleId == config.titleId
+                                           ? "SELECIONADO" : "SELECIONAR"});
+            }
+            if (games.empty()) {
+                state.cards[0].description =
+                    "O servico de jogos nao esta disponivel; a configuracao manual continua ativa.";
+            }
+            state.footer = "[A] Selecionar   [B] Voltar   [Cima/Baixo] Navegar   [+] Sair";
+            state.countLabel = std::to_string(games.size()) + " JOGOS";
             break;
     }
     state.selectedCard = state.cards.empty()
@@ -1006,6 +1235,12 @@ void buildUiState(graphical_ui::State& state,
 
 int main() {
     padConfigureInput(1, HidNpadStyleSet_NpadStandard);
+
+    const bool nsReady = R_SUCCEEDED(nsInitialize());
+    std::vector<InstalledGame> installedGames;
+    if (nsReady) {
+        scanInstalledGames(installedGames);
+    }
 
     const bool nifmReady = R_SUCCEEDED(nifmInitialize(NifmServiceType_User));
     const bool psmReady = R_SUCCEEDED(psmInitialize());
@@ -1021,6 +1256,57 @@ int main() {
     if (!configReady && configError.empty()) {
         configError = "Configuracao indisponivel.";
     }
+    std::vector<std::string> startupToasts;
+    const std::size_t bestFcGame = findBestFcGame(installedGames);
+    if (bestFcGame < installedGames.size()) {
+        const InstalledGame& detected = installedGames[bestFcGame];
+        const bool hasDefaultTitle =
+            config.titleId.empty() || config.titleId == kDefaultTitleId;
+        if (hasDefaultTitle) {
+            const AppConfig previous = config;
+            config.titleId = detected.titleId;
+            config.detectedGameName = detected.name;
+            std::string saveError;
+            if (configReady && saveConfig(config, saveError)) {
+                startupToasts.push_back(
+                    "Jogo detectado: " + detected.name +
+                    " (" + detected.titleId + ")");
+            } else if (!saveError.empty()) {
+                config = previous;
+                configError = saveError;
+            } else {
+                config = previous;
+            }
+        } else {
+            const std::string previousGameName = config.detectedGameName;
+            for (const InstalledGame& game : installedGames) {
+                if (game.titleId == config.titleId) {
+                    config.detectedGameName = game.name;
+                    break;
+                }
+            }
+            if (config.detectedGameName != previousGameName) {
+                std::string saveError;
+                if (!saveConfig(config, saveError)) {
+                    config.detectedGameName = previousGameName;
+                    configError = saveError;
+                }
+            }
+            startupToasts.push_back(
+                "Jogo detectado: " + detected.name +
+                " (" + detected.titleId + ")");
+        }
+    }
+    std::string importedKeyMessage;
+    const bool importedApiKey = configReady &&
+        importApiKey(config, importedKeyMessage);
+    if (importedApiKey) {
+        startupToasts.push_back(importedKeyMessage);
+    } else if (!importedKeyMessage.empty()) {
+        configError = importedKeyMessage;
+    }
+    const std::string startupToast =
+        startupToasts.empty() ? "" : startupToasts.front();
     std::string caError;
     const bool caBundleReady = ensureCaBundle(caError);
     if (!caBundleReady) {
@@ -1045,7 +1331,20 @@ int main() {
         if (nifmReady) {
             nifmExit();
         }
+        if (nsReady) {
+            nsExit();
+        }
         return 1;
+    }
+
+    ui_sound::Effects sounds;
+    if (config.soundEnabled && !sounds.initialize()) {
+        if (!configError.empty()) {
+            configError += "\n";
+        }
+        configError += "Audio SDL2 indisponivel; efeitos sonoros desativados nesta sessao.";
+    } else if (!startupToast.empty()) {
+        sounds.playSuccess();
     }
 
     PadState pad;
@@ -1058,6 +1357,9 @@ int main() {
     std::vector<PatchEntry> patches = loadPatchEntries(config.titleId);
     std::string activeName = activePatchName(config.titleId);
     std::string notice;
+    std::string toastMessage = startupToast;
+    Uint32 toastUntil = toastMessage.empty() ? 0 : SDL_GetTicks() + 3000;
+    std::size_t nextStartupToast = startupToasts.empty() ? 0 : 1;
     std::string modalTitle;
     std::string modalBody;
     std::size_t modalScroll = 0;
@@ -1088,6 +1390,34 @@ int main() {
         modalBody = body;
         modalScroll = 0;
         deleteConfirmation = false;
+    };
+
+    const auto showToast = [&](const std::string& message) {
+        toastMessage = message;
+        toastUntil = SDL_GetTicks() + 3000;
+        nextStartupToast = startupToasts.size();
+    };
+
+    const auto changePage = [&](std::size_t index) {
+        if (index >= 4) {
+            return;
+        }
+        if (selectedPage != index) {
+            sounds.playTabSwitch();
+        }
+        selectedPage = index;
+        page = pages[index];
+        selectedCard = 0;
+        if (page == graphical_ui::Page::Settings) {
+            std::string importMessage;
+            if (importApiKey(config, importMessage)) {
+                showToast(importMessage);
+                sounds.playSuccess();
+            } else if (!importMessage.empty()) {
+                setModal("Importacao da API Key", importMessage);
+                sounds.playError();
+            }
+        }
     };
 
     const auto launchPatch = [&](const std::string& prompt) {
@@ -1187,6 +1517,12 @@ int main() {
             patches[selectedCard].filename, config, result);
         refreshLibrary();
         setModal(activated ? "Patch ativado" : "Falha ao ativar", result);
+        if (activated) {
+            showToast("Patch aplicado no LayeredFS.");
+            sounds.playSuccess();
+        } else {
+            sounds.playError();
+        }
     };
 
     const auto deactivateCurrentPatch = [&]() {
@@ -1197,11 +1533,47 @@ int main() {
         setModal(deactivated ? "LayeredFS atualizado" : "Falha ao desativar",
                  error.empty() ? "Os arquivos gerados foram removidos."
                                : error);
+        if (deactivated) {
+            sounds.playSuccess();
+            showToast("Mod do aplicativo desativado.");
+        } else {
+            sounds.playError();
+        }
+    };
+
+    const auto selectInstalledGame = [&](const InstalledGame& game) {
+        const AppConfig previous = config;
+        config.titleId = game.titleId;
+        config.detectedGameName = game.name;
+        std::string saveError;
+        if (!saveConfig(config, saveError)) {
+            config = previous;
+            setModal("Falha ao salvar jogo", saveError);
+            sounds.playError();
+            return;
+        }
+        refreshLibrary();
+        page = graphical_ui::Page::Settings;
+        selectedPage = 3;
+        selectedCard = 0;
+        showToast("Jogo selecionado: " + game.name + " (" + game.titleId + ")");
+        sounds.playSuccess();
     };
 
     const auto performAction = [&]() {
+        sounds.playConfirm();
         if (sidebarFocus) {
             sidebarFocus = false;
+            if (page == graphical_ui::Page::Settings) {
+                std::string importMessage;
+                if (importApiKey(config, importMessage)) {
+                    showToast(importMessage);
+                    sounds.playSuccess();
+                } else if (!importMessage.empty()) {
+                    setModal("Importacao da API Key", importMessage);
+                    sounds.playError();
+                }
+            }
             return;
         }
         if (page == graphical_ui::Page::Generate) {
@@ -1225,21 +1597,65 @@ int main() {
             }
         } else if (page == graphical_ui::Page::Library) {
             activateSelectedPatch();
+        } else if (page == graphical_ui::Page::GamePicker) {
+            if (selectedCard == 0) {
+                std::string message;
+                if (configureTitleId(config, message)) {
+                    refreshLibrary();
+                    showToast(message);
+                    sounds.playSuccess();
+                    page = graphical_ui::Page::Settings;
+                    selectedPage = 3;
+                    selectedCard = 0;
+                } else if (!message.empty()) {
+                    setModal("Title ID", message);
+                    sounds.playError();
+                }
+            } else if (selectedCard - 1 < installedGames.size()) {
+                selectInstalledGame(installedGames[selectedCard - 1]);
+            }
         } else if (page == graphical_ui::Page::Settings) {
             if (selectedCard == 0) {
-                notice.clear();
-                configureTitleId(config, notice);
-                if (!notice.empty()) {
-                    refreshLibrary();
-                    setModal("Title ID", notice);
-                    notice.clear();
-                }
+                page = graphical_ui::Page::GamePicker;
+                selectedCard = 0;
             } else if (selectedCard == 1) {
-                setModal("Chave da API Gemini",
-                         "Status: " + maskApiKey(config.apiKey) +
-                         "\nEdite api_key em:\n" + kConfigPath +
-                         "\nA chave e armazenada somente no cartao SD.");
+                std::string message;
+                if (configureApiKey(config, message)) {
+                    showToast(message);
+                    sounds.playSuccess();
+                } else if (!message.empty()) {
+                    setModal("Chave da API Gemini", message);
+                    sounds.playError();
+                }
             } else if (selectedCard == 2) {
+                const bool previous = config.soundEnabled;
+                config.soundEnabled = !config.soundEnabled;
+                std::string saveError;
+                if (!saveConfig(config, saveError)) {
+                    config.soundEnabled = previous;
+                    setModal("Falha ao salvar sons", saveError);
+                    sounds.playError();
+                } else if (config.soundEnabled) {
+                    if (!sounds.initialize()) {
+                        config.soundEnabled = false;
+                        std::string rollbackError;
+                        saveConfig(config, rollbackError);
+                        setModal("Audio indisponivel",
+                                 rollbackError.empty()
+                                     ? "Nao foi possivel abrir o dispositivo SDL2."
+                                     : "Nao foi possivel abrir o dispositivo SDL2 nem "
+                                       "restaurar a configuracao: " + rollbackError);
+                        sounds.playError();
+                    } else {
+                        showToast("Sons da interface ativados.");
+                        sounds.playSuccess();
+                    }
+                } else {
+                    sounds.playConfirm();
+                    showToast("Sons da interface desativados.");
+                    sounds.shutdown();
+                }
+            } else if (selectedCard == 3) {
                 launchConnectionTest();
             } else {
                 setModal("Certificados TLS",
@@ -1263,6 +1679,13 @@ int main() {
                          ? (workerSuccess ? "Conexao confirmada" : "Falha na conexao")
                          : (workerSuccess ? "Patch aplicado" : "Falha ao gerar patch"),
                      workerMessage);
+            if (workerSuccess) {
+                sounds.playSuccess();
+                showToast(workerIsTest ? "Conexao Gemini validada."
+                                       : "Patch aplicado no LayeredFS.");
+            } else {
+                sounds.playError();
+            }
             if (!workerIsTest) {
                 refreshLibrary();
             }
@@ -1279,8 +1702,19 @@ int main() {
         }
 
         uiState.page = page;
-        buildUiState(uiState, config, patches, activeName, networkStatus, battery,
+        if (toastUntil != 0 && SDL_TICKS_PASSED(SDL_GetTicks(), toastUntil)) {
+            if (nextStartupToast < startupToasts.size()) {
+                toastMessage = startupToasts[nextStartupToast++];
+                toastUntil = SDL_GetTicks() + 3000;
+            } else {
+                toastMessage.clear();
+                toastUntil = 0;
+            }
+        }
+        buildUiState(uiState, config, patches, installedGames, activeName,
+                     networkStatus, battery,
                      sidebarFocus, notice, createdConfig, configError);
+        uiState.toastMessage = toastMessage;
         uiState.loading = loading;
         uiState.modalTitle = modalTitle;
         uiState.modalBody = modalBody;
@@ -1330,8 +1764,10 @@ int main() {
 
             if (!modalTitle.empty()) {
                 if (deleteConfirmation && (buttons & HidNpadButton_A) != 0) {
+                    sounds.playConfirm();
                     deleteSelectedPatch();
                 } else if ((buttons & HidNpadButton_B) != 0) {
+                    sounds.playBack();
                     modalTitle.clear();
                     modalBody.clear();
                     deleteConfirmation = false;
@@ -1347,18 +1783,18 @@ int main() {
                     }
                 }
             } else {
-                if (touchedX >= 16 && touchedX < 280 &&
-                    touchedY >= 96 && touchedY < 96 + 4 * 92) {
-                    selectedPage = static_cast<std::size_t>((touchedY - 96) / 92);
-                    page = pages[selectedPage];
+                if (touchedX >= 16 && touchedX < 310 &&
+                    touchedY >= 88 && touchedY < 88 + 4 * 92) {
+                    const std::size_t tappedPage =
+                        static_cast<std::size_t>((touchedY - 88) / 92);
+                    changePage(tappedPage);
                     sidebarFocus = false;
-                    selectedCard = 0;
-                } else if (touchedX >= 300 && touchedY >= 166 &&
-                           touchedY < 166 + 4 * 105) {
+                } else if (touchedX >= 310 && touchedY >= 180 &&
+                           touchedY < 180 + 4 * 102) {
                     const std::size_t firstCard =
                         selectedCard >= 4 ? selectedCard - 3 : 0;
                     const std::size_t row =
-                        static_cast<std::size_t>((touchedY - 166) / 105);
+                        static_cast<std::size_t>((touchedY - 180) / 102);
                     const std::size_t tappedCard = firstCard + row;
                     if (tappedCard < uiState.cards.size()) {
                         selectedCard = tappedCard;
@@ -1368,13 +1804,13 @@ int main() {
                 }
 
                 if (navigation != 0) {
+                    sounds.playMove();
                     if (sidebarFocus) {
                         const int pageCount = 4;
                         const int current = static_cast<int>(selectedPage);
-                        selectedPage = static_cast<std::size_t>(
+                        const std::size_t nextPage = static_cast<std::size_t>(
                             (current + navigation + pageCount) % pageCount);
-                        page = pages[selectedPage];
-                        selectedCard = 0;
+                        changePage(nextPage);
                     } else if (!uiState.cards.empty()) {
                         const std::size_t count = uiState.cards.size();
                         selectedCard = navigation > 0
@@ -1393,16 +1829,22 @@ int main() {
                     const int direction =
                         (buttons & HidNpadButton_R) != 0 ? 1 : -1;
                     const int current = static_cast<int>(selectedPage);
-                    selectedPage = static_cast<std::size_t>(
+                    const std::size_t nextPage = static_cast<std::size_t>(
                         (current + direction + 4) % 4);
-                    page = pages[selectedPage];
-                    selectedCard = 0;
+                    changePage(nextPage);
                 }
 
                 if ((buttons & HidNpadButton_Plus) != 0) {
                     running = false;
                 } else if ((buttons & HidNpadButton_B) != 0) {
-                    openReport(kLastPatchPath, "Relatorio do ultimo patch");
+                    sounds.playBack();
+                    if (page == graphical_ui::Page::GamePicker) {
+                        page = graphical_ui::Page::Settings;
+                        selectedPage = 3;
+                        selectedCard = 0;
+                    } else {
+                        openReport(kLastPatchPath, "Relatorio do ultimo patch");
+                    }
                 } else if ((buttons & HidNpadButton_Minus) != 0 &&
                            page == graphical_ui::Page::Library) {
                     if (!patches.empty() && selectedCard < patches.size()) {
@@ -1414,9 +1856,11 @@ int main() {
                     }
                 } else if ((buttons & HidNpadButton_X) != 0 &&
                            page == graphical_ui::Page::Library) {
+                    sounds.playConfirm();
                     deactivateCurrentPatch();
                 } else if ((buttons & HidNpadButton_Y) != 0 &&
                            page == graphical_ui::Page::Library) {
+                    sounds.playConfirm();
                     if (!patches.empty() && selectedCard < patches.size()) {
                         openReport(kPatchDirectory + "/" +
                                        patches[selectedCard].filename,
@@ -1440,6 +1884,7 @@ int main() {
     if (worker.joinable()) {
         worker.join();
     }
+    sounds.shutdown();
     interface.shutdown();
 
     if (curlReady) {
@@ -1453,6 +1898,9 @@ int main() {
     }
     if (psmReady) {
         psmExit();
+    }
+    if (nsReady) {
+        nsExit();
     }
     return 0;
 }
