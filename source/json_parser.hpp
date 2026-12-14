@@ -1,0 +1,61 @@
+#pragma once
+
+#include <cstdint>
+#include <map>
+#include <string>
+#include <variant>
+#include <vector>
+
+namespace json_parser {
+
+class Value {
+public:
+    using Array = std::vector<Value>;
+    using Object = std::map<std::string, Value>;
+
+    Value();
+    Value(std::nullptr_t);
+    Value(bool value);
+    Value(int value);
+    Value(std::int64_t value);
+    Value(double value);
+    Value(const char* value);
+    Value(const std::string& value);
+    Value(std::string&& value);
+    Value(const Array& value);
+    Value(Array&& value);
+    Value(const Object& value);
+    Value(Object&& value);
+
+    bool isNull() const;
+    bool isBoolean() const;
+    bool isInteger() const;
+    bool isNumber() const;
+    bool isString() const;
+    bool isArray() const;
+    bool isObject() const;
+
+    bool asBoolean() const;
+    std::int64_t asInteger() const;
+    double asNumber() const;
+    const std::string& asString() const;
+    const Array& asArray() const;
+    Array& asArray();
+    const Object& asObject() const;
+    Object& asObject();
+
+    const Value* find(const std::string& key) const;
+    Value* find(const std::string& key);
+    const Value& at(const std::string& key) const;
+    Value& operator[](const std::string& key);
+
+private:
+    using Storage = std::variant<std::nullptr_t, bool, std::int64_t, double,
+                                 std::string, Array, Object>;
+    Storage value_;
+};
+
+Value parse(const std::string& input);
+std::string stringify(const Value& value, unsigned int indentWidth = 0);
+
+}  // namespace json_parser

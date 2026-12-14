@@ -1,0 +1,28 @@
+name: Build Nintendo Switch homebrew
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: devkitpro/devkita64:latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build and verify NRO
+        run: |
+          make clean && make
+          test -s FC27-Gemini-Patcher.nro
+
+      - name: Upload NRO artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: FC27-Gemini-Patcher
+          path: FC27-Gemini-Patcher.nro
+          if-no-files-found: error
