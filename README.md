@@ -1,8 +1,9 @@
 # FC27-Gemini-Patcher
 
-Homebrew em C++17 para Nintendo Switch que solicita propostas de patches ao
-Google Gemini, mantém uma biblioteca local e exporta arquivos de override para
-o LayeredFS do Atmosphère.
+Homebrew gráfico em C++17 para Nintendo Switch. A interface SDL2 em 1280x720
+usa a fonte compartilhada do sistema e permite solicitar propostas ao Google
+Gemini, organizar a biblioteca e exportar arquivos de override para o LayeredFS
+do Atmosphère.
 
 ## Instalação
 
@@ -45,14 +46,29 @@ arquivo `cacert.pem` que já exista não é sobrescrito.
 
 ## Uso
 
-- **A** abre o teclado nativo para descrever um patch de até 500 caracteres.
-- **X** abre quatro presets selecionáveis com o D-Pad.
-- **Y** lista os patches salvos. **A** aplica o selecionado, **R** remove apenas
-  os arquivos que este aplicativo gera no LayeredFS e **Minus** exclui o JSON da
-  biblioteca (os arquivos já aplicados permanecem até serem desativados).
-- **L** permite configurar o Title ID.
-- **B** mostra o relatório do último patch.
-- **+** encerra o aplicativo.
+A tela apresenta um cabeçalho com rede, status da chave, Title ID e bateria,
+uma barra lateral com as quatro seções e cartões para as ações disponíveis.
+Navegue pelas abas e cartões com o D-Pad ou analógico esquerdo; a tela de toque
+seleciona abas e cartões.
+
+- **Gerar Patch (IA):** pressione **A** no cartão principal para abrir o teclado
+  nativo e digitar um pedido de até 500 caracteres. Cartões recentes permitem
+  repetir pedidos anteriores.
+- **Presets Rapidos:** selecione um dos quatro cartões para enviar o pedido ao
+  Gemini.
+- **Patches Salvos:** **A** ativa o patch selecionado, **X** desativa os arquivos
+  gerados pelo aplicativo, **Y** abre seus detalhes e **Minus** exclui o JSON da
+  biblioteca. A exclusão não remove arquivos já ativos.
+- **Configuracoes:** **A** no cartão Title ID abre o teclado; os outros cartões
+  mostram o status da chave, testam a conexão HTTPS ou informam o bundle CA.
+- **B** abre o relatório do último patch e fecha relatórios/modais; use Cima/Baixo
+  para percorrer o texto.
+- **Esquerda/Direita** alterna o foco entre barra lateral e conteúdo; **L/R**
+  troca rapidamente de seção. **+** encerra o aplicativo.
+
+Durante chamadas ao Gemini, uma janela de carregamento permanece animada. A
+interface é renderizada a 60 FPS e usa a fonte compartilhada padrão do Horizon,
+sem depender de arquivos de fonte no SD.
 
 Os JSONs gerados ficam em
 `sdmc:/switch/FC27-Gemini-Patcher/patches/`; o último também é salvo como
@@ -66,7 +82,7 @@ sdmc:/atmosphere/contents/<TITLE_ID>/romfs/
 └── data/locale/ai_patch_strings.txt
 ```
 
-Desative os arquivos gerados com **R** no gerenciador antes de remover o cartão
+Desative os arquivos gerados com **X** no gerenciador antes de remover o cartão
 SD. O exportador só remove esses quatro caminhos e não apaga outros arquivos ou
 mods.
 
@@ -85,3 +101,5 @@ A workflow roda em `devkitpro/devkita64:latest` em pushes para `main` e pode ser
 iniciada manualmente. Ela usa somente as ferramentas e bibliotecas já presentes
 na imagem, executa `make clean && make`, verifica o `.nro` e publica o arquivo
 como artifact. O parser JSON próprio usa apenas a STL do C++17.
+O Makefile também liga SDL2, SDL2_ttf, FreeType e as bibliotecas gráficas
+disponíveis na imagem.
