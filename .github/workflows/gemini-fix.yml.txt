@@ -1,0 +1,90 @@
+name: Remover Validacao AIza
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  fix-apikey:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Remover verificacao AIza com Gemini
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          python3 - << 'EOF'
+          import glob, json, os, urllib.request
+
+          exts = (".cpp", ".hpp", ".h", ".c")
+          target_files = {}
+          for folder in ("source", "tests"):
+              for path in sorted(glob.glob(f"{folder}/**/*", recursive=True)):
+                  if os.path.isfile(path) and path.endswith(exts):
+                      with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                          content = f.read()
+                      if any(k in content for k in ("AIza", "isApiKey", "api_key", "apiKey", "ApiKey")):
+                          target_files[path] = content
+
+          if not target_files:
+              raise SystemExit("Nenhum ficheiro com validacao de API key encontrado.")
+
+          print("Ficheiros enviados para analise:", list(target_files.keys()))
+
+          files_bundle = "\n\n".join(
+              f"=== FILE: {p} ===\n{c}" for p, c in target_files.items()
+          )
+
+          prompt = (
+              "Analise os ficheiros C++ abaixo. Encontre qualquer validacao que exija que a chave de API "
+              "comece com 'AIza' (ou tenha prefixo/tamanho fixo especifico do Google AI Studio) e remova essa restricao, "
+              "aceitando qualquer chave nao vazia (ex: !key.empty()). "
+              "Se houver testes em tests/ que falhem por exigirem o prefixo 'AIza', ajuste apenas essa assercao. "
+              "Mantenha todo o resto do codigo exatamente igual, sem quebrar a compilacao C++17. "
+              "Responda APENAS com um JSON valido no formato: "
+              '{"summary": "explicacao curta de onde estava o AIza", "files": [{"path": "caminho/do/ficheiro", "content": "conteudo completo atualizado"}]}'
+              "\n\n" + files_bundle
+          )
+
+          payload = {
+              "contents": [{"parts": [{"text": prompt}]}],
+              "generationConfig": {"responseMimeType": "application/json"}
+          }
+
+          url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={os.environ['GEMINI_API_KEY']}"
+          req = urllib.request.Request(
+              url,
+              data=json.dumps(payload).encode("utf-8"),
+              headers={"Content-Type": "application/json"}
+          )
+
+          with urllib.request.urlopen(req) as resp:
+              data = json.loads(resp.read().decode("utf-8"))
+
+          raw_text = data["candidates"][0]["content"]["parts"][0]["text"]
+          result = json.loads(raw_text)
+
+          print("Resumo:", result.get("summary", ""))
+
+          updated = 0
+          for item in result.get("files", []):
+              p = item["path"]
+              if p in target_files:
+                  with open(p, "w", encoding="utf-8") as f:
+                      f.write(item["content"])
+                  print(f"Atualizado: {p}")
+                  updated += 1
+
+          if updated == 0:
+              raise SystemExit("Nenhum ficheiro foi atualizado.")
+          EOF
+
+      - name: Guardar alteracao no repositorio
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add source/ tests/
+          git diff --cached --quiet || git commit -m "Remove AIza prefix requirement from API key validation"
+          git push
