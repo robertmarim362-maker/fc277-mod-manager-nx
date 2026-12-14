@@ -18,7 +18,7 @@ APP_AUTHOR  := FC27-Gemini-Patcher
 APP_VERSION := 1.0.0
 
 ARCH       := -march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE
-CFLAGS     := -g -Wall -Wextra -Wpedantic -O2 -ffunction-sections $(ARCH) $(DEFINES)
+CFLAGS     := -g -Wall -O2 -ffunction-sections $(ARCH) $(DEFINES)
 CXXFLAGS   := $(CFLAGS) -std=gnu++17 -fno-rtti
 CXXFLAGS   += -I$(DEVKITPRO)/libnx/include -I$(PORTLIBS)/include -D__SWITCH__
 ASFLAGS    := -g $(ARCH)

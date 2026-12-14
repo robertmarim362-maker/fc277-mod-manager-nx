@@ -2,7 +2,9 @@ name: Build Nintendo Switch homebrew
 
 on:
   push:
-  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
 
 jobs:
   build:
@@ -13,11 +15,10 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install Switch dependencies
-        run: dkp-pacman -Syu --noconfirm switch-curl switch-mbedtls switch-nlohmann-json
-
-      - name: Build NRO
-        run: make
+      - name: Build and verify NRO
+        run: |
+          make clean && make
+          test -s FC27-Gemini-Patcher.nro
 
       - name: Upload NRO artifact
         uses: actions/upload-artifact@v4

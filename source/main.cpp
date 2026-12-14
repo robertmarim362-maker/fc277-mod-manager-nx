@@ -1,301 +1,366 @@
 #include <switch.h>
 
+#include "json_parser.hpp"
+#include "patch_exporter.hpp"
+
 #include <curl/curl.h>
-#include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <cerrno>
 #include <cctype>
 #include <cstdio>
+#include <ctime>
+#include <dirent.h>
 #include <fstream>
-#include <iostream>
+#include <iterator>
 #include <string>
 #include <sys/stat.h>
+#include <utility>
 #include <vector>
 
 namespace {
 
-using json = nlohmann::json;
+using json_parser::Value;
 
-constexpr const char* kConfigDirectory = "sdmc:/switch/FC27-Gemini-Patcher";
-constexpr const char* kConfigPath = "sdmc:/switch/FC27-Gemini-Patcher/config.json";
-constexpr const char* kLastPatchPath = "sdmc:/switch/FC27-Gemini-Patcher/last_patch.json";
-constexpr const char* kDefaultApiKey = "COLE_SUA_API_KEY_AQUI";
-constexpr const char* kDefaultTitleId = "0100000000000000";
+const std::string kAppDirectory = "sdmc:/switch/FC27-Gemini-Patcher";
+const std::string kConfigPath = kAppDirectory + "/config.json";
+const std::string kPatchDirectory = kAppDirectory + "/patches";
+const std::string kLastPatchPath = kAppDirectory + "/last_patch.json";
+const std::string kDefaultApiKey = "COLE_SUA_API_KEY_AQUI";
+const std::string kDefaultTitleId = "0100000000000000";
+const std::string kDefaultModel = "gemini-2.5-flash";
+const char* kGeminiBaseUrl =
+    "https://generativelanguage.googleapis.com/v1beta/models/";
 
 struct AppConfig {
-    std::string apiKey;
-    std::string titleId;
+    std::string apiKey = kDefaultApiKey;
+    std::string titleId = kDefaultTitleId;
+    std::string model = kDefaultModel;
 };
 
 struct HttpResponse {
     std::string body;
+    bool allocationFailed = false;
+    bool tooLarge = false;
 };
+
+constexpr std::size_t kMaxResponseBytes = 2 * 1024 * 1024;
+
+const Value* getMember(const Value& object, const std::string& key) {
+    return object.find(key);
+}
+
+std::string getString(const Value& object, const std::string& key,
+                      const std::string& fallback = "") {
+    const Value* value = getMember(object, key);
+    return value != nullptr && value->isString() ? value->asString() : fallback;
+}
 
 bool makeDirectories(const std::string& path) {
     std::string current;
     std::size_t start = 0;
-
     while (start < path.size()) {
         const std::size_t end = path.find('/', start);
         const std::string segment =
             path.substr(start, end == std::string::npos ? std::string::npos : end - start);
-
         if (!segment.empty()) {
             if (!current.empty()) {
                 current += '/';
             }
             current += segment;
-
-            if (current != "sdmc:") {
-                if (mkdir(current.c_str(), 0777) != 0 && errno != EEXIST) {
-                    return false;
-                }
+            if (current != "sdmc:" &&
+                mkdir(current.c_str(), 0777) != 0 && errno != EEXIST) {
+                return false;
             }
         }
-
         if (end == std::string::npos) {
             break;
         }
         start = end + 1;
     }
-
     return true;
 }
 
-bool writeJsonFile(const std::string& path, const json& value) {
-    std::ofstream output(path);
+bool writeTextFile(const std::string& path, const std::string& contents) {
+    std::ofstream output(path.c_str(), std::ios::binary);
     if (!output) {
         return false;
     }
-    output << value.dump(2) << '\n';
+    output << contents;
+    output.flush();
     return output.good();
 }
 
-bool loadConfig(AppConfig& config, std::string& error) {
-    if (!makeDirectories(kConfigDirectory)) {
-        error = "Nao foi possivel criar a pasta de configuracao no SD.";
+bool readTextFile(const std::string& path, std::string& contents) {
+    std::ifstream input(path.c_str(), std::ios::binary);
+    if (!input) {
         return false;
     }
+    contents.assign(std::istreambuf_iterator<char>(input),
+                    std::istreambuf_iterator<char>());
+    return !input.bad();
+}
 
-    json contents = json::object();
-    bool shouldWrite = false;
-    std::ifstream input(kConfigPath);
-    if (input) {
-        try {
-            input >> contents;
-        } catch (const json::exception& exception) {
-            error = std::string("config.json invalido: ") + exception.what();
-            return false;
-        }
-        if (!contents.is_object()) {
-            error = "config.json deve conter um objeto JSON.";
-            return false;
-        }
-    } else {
-        shouldWrite = true;
+bool writeJsonFile(const std::string& path, const Value& value) {
+    return writeTextFile(path, json_parser::stringify(value, 2) + "\n");
+}
+
+bool readJsonFile(const std::string& path, Value& value, std::string& error) {
+    std::string contents;
+    if (!readTextFile(path, contents)) {
+        error = "Nao foi possivel ler " + path + ".";
+        return false;
     }
-
-    if (!contents.contains("api_key") || !contents["api_key"].is_string()) {
-        contents["api_key"] = kDefaultApiKey;
-        shouldWrite = true;
-    }
-    if (!contents.contains("title_id") || !contents["title_id"].is_string()) {
-        contents["title_id"] = kDefaultTitleId;
-        shouldWrite = true;
-    }
-
-    config.apiKey = contents["api_key"].get<std::string>();
-    config.titleId = contents["title_id"].get<std::string>();
-
-    if (shouldWrite && !writeJsonFile(kConfigPath, contents)) {
-        error = "Nao foi possivel gravar config.json no SD.";
+    try {
+        value = json_parser::parse(contents);
+    } catch (const std::exception& exception) {
+        error = std::string("JSON invalido em ") + path + ": " + exception.what();
         return false;
     }
     return true;
 }
 
-bool validTitleId(const std::string& titleId) {
-    return titleId.size() == 16 &&
-           std::all_of(titleId.begin(), titleId.end(), [](unsigned char character) {
-               return std::isxdigit(character) != 0;
-           });
+bool isValidModel(const std::string& model) {
+    if (model.empty() || model.size() > 80) {
+        return false;
+    }
+    for (unsigned char character : model) {
+        if (!std::isalnum(character) && character != '-' &&
+            character != '_' && character != '.') {
+            return false;
+        }
+    }
+    return true;
 }
 
-std::size_t receiveBody(char* data, std::size_t size, std::size_t count, void* context) {
-    const std::size_t bytes = size * count;
-    auto* response = static_cast<HttpResponse*>(context);
-    response->body.append(data, bytes);
-    return bytes;
+bool loadConfig(AppConfig& config, std::string& error, bool& created) {
+    created = false;
+    if (!makeDirectories(kAppDirectory) || !makeDirectories(kPatchDirectory)) {
+        error = "Nao foi possivel criar as pastas do aplicativo no SD.";
+        return false;
+    }
+
+    struct stat status {};
+    if (stat(kConfigPath.c_str(), &status) != 0) {
+        Value::Object defaults;
+        defaults["api_key"] = kDefaultApiKey;
+        defaults["title_id"] = kDefaultTitleId;
+        defaults["model"] = kDefaultModel;
+        if (!writeJsonFile(kConfigPath, Value(std::move(defaults)))) {
+            error = "Nao foi possivel criar config.json no SD.";
+            return false;
+        }
+        created = true;
+        return true;
+    }
+
+    Value contents;
+    if (!readJsonFile(kConfigPath, contents, error) || !contents.isObject()) {
+        if (error.empty()) {
+            error = "config.json deve conter um objeto JSON.";
+        }
+        return false;
+    }
+
+    config.apiKey = getString(contents, "api_key", kDefaultApiKey);
+    config.titleId = getString(contents, "title_id", kDefaultTitleId);
+    config.model = getString(contents, "model", kDefaultModel);
+    bool changed = false;
+    if (getMember(contents, "api_key") == nullptr ||
+        !getMember(contents, "api_key")->isString()) {
+        contents["api_key"] = kDefaultApiKey;
+        config.apiKey = kDefaultApiKey;
+        changed = true;
+    }
+    if (getMember(contents, "title_id") == nullptr ||
+        !getMember(contents, "title_id")->isString()) {
+        contents["title_id"] = kDefaultTitleId;
+        config.titleId = kDefaultTitleId;
+        changed = true;
+    }
+    if (getMember(contents, "model") == nullptr ||
+        !getMember(contents, "model")->isString()) {
+        contents["model"] = kDefaultModel;
+        config.model = kDefaultModel;
+        changed = true;
+    }
+    if (changed && !writeJsonFile(kConfigPath, contents)) {
+        error = "Nao foi possivel atualizar config.json no SD.";
+        return false;
+    }
+    if (!patch_exporter::validTitleId(config.titleId)) {
+        error = "title_id deve conter exatamente 16 caracteres hexadecimais.";
+        return false;
+    }
+    if (!isValidModel(config.model)) {
+        error = "model contem caracteres invalidos para a URL da API.";
+        return false;
+    }
+    return true;
+}
+
+bool saveConfig(const AppConfig& config, std::string& error) {
+    Value::Object contents;
+    contents["api_key"] = config.apiKey;
+    contents["title_id"] = config.titleId;
+    contents["model"] = config.model;
+    if (!writeJsonFile(kConfigPath, Value(std::move(contents)))) {
+        error = "Nao foi possivel salvar config.json.";
+        return false;
+    }
+    return true;
 }
 
 std::string trim(const std::string& text) {
     const std::size_t first = text.find_first_not_of(" \t\r\n");
     if (first == std::string::npos) {
-        return {};
+        return "";
     }
     const std::size_t last = text.find_last_not_of(" \t\r\n");
     return text.substr(first, last - first + 1);
 }
 
-std::string removeMarkdownFence(const std::string& text) {
-    std::string cleaned = trim(text);
-    if (cleaned.compare(0, 3, "```") == 0) {
-        const std::size_t firstLineEnd = cleaned.find('\n');
-        if (firstLineEnd != std::string::npos) {
-            cleaned = cleaned.substr(firstLineEnd + 1);
-        }
-        const std::size_t closingFence = cleaned.rfind("```");
-        if (closingFence != std::string::npos) {
-            cleaned.erase(closingFence);
-        }
+bool showKeyboard(const char* header, std::size_t maxLength, std::string& output) {
+    SwkbdConfig keyboard;
+    char buffer[2001] = {};
+    if (R_FAILED(swkbdCreate(&keyboard, 0))) {
+        return false;
     }
-    return trim(cleaned);
+    swkbdConfigMakePresetDefault(&keyboard);
+    swkbdConfigSetHeaderText(&keyboard, header);
+    swkbdConfigSetStringLenMax(&keyboard, static_cast<u32>(maxLength));
+    const Result result = swkbdShow(&keyboard, buffer, sizeof(buffer));
+    swkbdClose(&keyboard);
+    if (R_FAILED(result)) {
+        return false;
+    }
+    output = trim(buffer);
+    return !output.empty();
 }
 
-bool validatePatch(const json& patch, std::string& error) {
-    if (!patch.is_object()) {
-        error = "A resposta precisa ser um objeto JSON.";
-        return false;
+std::string currentTimestamp() {
+    const std::time_t now = std::time(nullptr);
+    const std::tm* utc = std::gmtime(&now);
+    if (utc == nullptr) {
+        return "unknown";
     }
+    char buffer[32] = {};
+    if (std::strftime(buffer, sizeof(buffer), "%Y-%m-%dT%H:%M:%SZ", utc) == 0) {
+        return "unknown";
+    }
+    return buffer;
+}
 
-    for (const char* field : {"players", "transfers", "locale_edits"}) {
-        const auto iterator = patch.find(field);
-        if (iterator == patch.end() || !iterator->is_array()) {
-            error = std::string("A resposta precisa conter o array '") + field + "'.";
-            return false;
+std::string filenameTimestamp() {
+    const std::time_t now = std::time(nullptr);
+    return std::to_string(static_cast<long long>(now));
+}
+
+std::string makeSlug(const std::string& name) {
+    std::string slug;
+    bool previousDash = false;
+    for (unsigned char character : name) {
+        if (std::isalnum(character)) {
+            slug.push_back(static_cast<char>(std::tolower(character)));
+            previousDash = false;
+        } else if (!slug.empty() && !previousDash) {
+            slug.push_back('-');
+            previousDash = true;
         }
-        if (!std::all_of(iterator->begin(), iterator->end(), [](const json& item) {
-                return item.is_object();
-            })) {
-            error = std::string("Todos os itens de '") + field + "' devem ser objetos JSON.";
-            return false;
+        if (slug.size() >= 48) {
+            break;
         }
     }
-    return true;
+    while (!slug.empty() && slug.back() == '-') {
+        slug.pop_back();
+    }
+    return slug.empty() ? "fc27-patch" : slug;
 }
 
-bool requestPatch(const std::string& apiKey, const std::string& prompt, json& patch,
-                  std::string& error) {
-    CURL* curl = curl_easy_init();
-    if (curl == nullptr) {
-        error = "Nao foi possivel inicializar o cliente HTTPS.";
-        return false;
+std::vector<std::string> listSavedPatches() {
+    std::vector<std::string> patches;
+    DIR* directory = opendir(kPatchDirectory.c_str());
+    if (directory == nullptr) {
+        return patches;
     }
-
-    char* escapedKey = curl_easy_escape(curl, apiKey.c_str(), static_cast<int>(apiKey.size()));
-    if (escapedKey == nullptr) {
-        curl_easy_cleanup(curl);
-        error = "Nao foi possivel codificar a chave da API.";
-        return false;
+    while (dirent* entry = readdir(directory)) {
+        const std::string name(entry->d_name);
+        if (name.size() > 5 && name.compare(name.size() - 5, 5, ".json") == 0) {
+            patches.push_back(name);
+        }
     }
-
-    const std::string url =
-        std::string("https://generativelanguage.googleapis.com/v1beta/models/"
-                    "gemini-2.5-flash:generateContent?key=") +
-        escapedKey;
-    curl_free(escapedKey);
-
-    const std::string instructions =
-        "Return ONLY a valid JSON object, without Markdown fences, with exactly these "
-        "top-level arrays: players, transfers, locale_edits. Every array item must be "
-        "a JSON object. Use descriptive fields and values for a proposed EA Sports FC 27 "
-        "modification. Do not claim that unsupported game file formats are known. "
-        "User request: ";
-    const json part = {{"text", instructions + prompt}};
-    const json content = {{"parts", json::array({part})}};
-    const json request = {
-        {"contents", json::array({content})},
-        {"generationConfig", {{"responseMimeType", "application/json"}}}
-    };
-    const std::string requestBody = request.dump();
-    HttpResponse response;
-    curl_slist* headers = curl_slist_append(nullptr, "Content-Type: application/json");
-    if (headers == nullptr) {
-        curl_easy_cleanup(curl);
-        error = "Nao foi possivel preparar os cabecalhos HTTP.";
-        return false;
-    }
-    CURLcode result = CURLE_OK;
-    long httpStatus = 0;
-
-    curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
-    curl_easy_setopt(curl, CURLOPT_POST, 1L);
-    curl_easy_setopt(curl, CURLOPT_POSTFIELDS, requestBody.c_str());
-    curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, static_cast<long>(requestBody.size()));
-    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
-    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, receiveBody);
-    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
-    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 30L);
-    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 120L);
-    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
-
-    result = curl_easy_perform(curl);
-    if (result == CURLE_OK) {
-        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &httpStatus);
-    }
-    curl_slist_free_all(headers);
-    curl_easy_cleanup(curl);
-
-    if (result != CURLE_OK) {
-        error = std::string("Falha HTTPS: ") + curl_easy_strerror(result) +
-                ". A verificacao de certificados esta ativa.";
-        return false;
-    }
-    if (httpStatus < 200 || httpStatus >= 300) {
-        error = "A API Gemini retornou HTTP " + std::to_string(httpStatus) + ".";
-        return false;
-    }
-
-    try {
-        const json apiResponse = json::parse(response.body);
-        const std::string responseText =
-            apiResponse.at("candidates").at(0).at("content").at("parts").at(0).at("text")
-                .get<std::string>();
-        patch = json::parse(removeMarkdownFence(responseText));
-    } catch (const json::exception& exception) {
-        error = std::string("Resposta da API invalida: ") + exception.what();
-        return false;
-    }
-
-    return validatePatch(patch, error);
+    closedir(directory);
+    std::sort(patches.begin(), patches.end());
+    return patches;
 }
 
-bool savePatch(const json& patch, const std::string& titleId, std::string& error) {
-    if (!writeJsonFile(kLastPatchPath, patch)) {
-        error = "Nao foi possivel gravar last_patch.json na pasta do aplicativo.";
-        return false;
+std::string maskApiKey(const std::string& apiKey) {
+    if (apiKey == kDefaultApiKey || apiKey.empty()) {
+        return "nao configurada";
     }
-
-    const std::string romfsDirectory =
-        std::string("sdmc:/atmosphere/contents/") + titleId + "/romfs";
-    if (!makeDirectories(romfsDirectory)) {
-        error = "Patch salvo, mas nao foi possivel criar a pasta LayeredFS.";
-        return false;
+    if (apiKey.size() <= 4) {
+        return "****";
     }
-    const std::string romfsPatchPath = romfsDirectory + "/last_patch.json";
-    if (!writeJsonFile(romfsPatchPath, patch)) {
-        error = "Patch salvo, mas nao foi possivel gravar o JSON na pasta LayeredFS.";
-        return false;
-    }
-    return true;
+    return "****" + apiKey.substr(apiKey.size() - 4);
 }
 
-bool readLastPatch(json& patch, std::string& error) {
-    std::ifstream input(kLastPatchPath);
-    if (!input) {
-        error = "Ainda nao existe um last_patch.json salvo.";
-        return false;
+std::string activePatchName(const std::string& titleId) {
+    if (!patch_exporter::validTitleId(titleId)) {
+        return "Title ID invalido";
     }
-    try {
-        input >> patch;
-    } catch (const json::exception& exception) {
-        error = std::string("last_patch.json invalido: ") + exception.what();
-        return false;
+    const std::string manifestPath =
+        patch_exporter::getRomfsDirectory(titleId) + "/ai_patch_manifest.json";
+    Value manifest;
+    std::string error;
+    if (!readJsonFile(manifestPath, manifest, error) || !manifest.isObject()) {
+        return "Nenhum";
     }
-    return validatePatch(patch, error);
+    return getString(manifest, "patch_name", "Desconhecido");
+}
+
+std::string wifiStatus(bool nifmReady) {
+    if (!nifmReady) {
+        return "indisponivel";
+    }
+    NifmInternetConnectionType connectionType{};
+    NifmInternetConnectionStatus connectionStatus{};
+    u32 wifiStrength = 0;
+    if (R_FAILED(nifmGetInternetConnectionStatus(
+            &connectionType, &wifiStrength, &connectionStatus))) {
+        return "indisponivel";
+    }
+    if (connectionStatus != NifmInternetConnectionStatus_Connected) {
+        return "offline";
+    }
+    return connectionType == NifmInternetConnectionType_WiFi ? "Wi-Fi online" : "online";
+}
+
+void renderHome(const AppConfig& config, bool nifmReady, bool createdConfig,
+                const std::string& configError) {
+    consoleClear();
+    std::printf("FC27-Gemini-Patcher | Gerenciador de Mods\n\n");
+    std::printf("Rede: %s\n", wifiStatus(nifmReady).c_str());
+    std::printf("API Key: %s\n", maskApiKey(config.apiKey).c_str());
+    std::printf("Title ID: %s\n", config.titleId.c_str());
+    std::printf("Patch ativo: %s\n", activePatchName(config.titleId).c_str());
+    std::printf("Patches salvos: %u\n\n",
+                static_cast<unsigned int>(listSavedPatches().size()));
+    if (createdConfig || config.apiKey == kDefaultApiKey) {
+        std::printf("Edite %s/config.json e configure api_key.\n\n",
+                    kAppDirectory.c_str());
+    } else if (!configError.empty()) {
+        std::printf("Configuracao: %s\n\n", configError.c_str());
+    }
+    std::printf("[A] Gerar patch IA   [X] Presets rapidos\n");
+    std::printf("[Y] Gerenciar patches salvos\n");
+    std::printf("[L] Configurar Title ID   [B] Relatorio do ultimo patch\n");
+    std::printf("[+] Sair\n");
+    consoleUpdate(nullptr);
+}
+
+std::size_t countField(const Value& patch, const char* field) {
+    const Value* value = patch.find(field);
+    return value != nullptr && value->isArray() ? value->asArray().size() : 0;
 }
 
 void waitForAnyButton() {
@@ -317,108 +382,521 @@ void waitForAnyButton() {
     }
 }
 
-void displayPatchSummary() {
+void showMessage(const std::string& message) {
     consoleClear();
-    json patch;
-    std::string error;
-    if (!readLastPatch(patch, error)) {
-        std::printf("Erro: %s\n\nPressione qualquer botao para voltar.", error.c_str());
-        consoleUpdate(NULL);
-        waitForAnyButton();
-        return;
-    }
-
-    std::printf("Ultimo patch salvo\n\n");
-    for (const char* field : {"players", "transfers", "locale_edits"}) {
-        const json& items = patch[field];
-        std::printf("%s: %u\n", field, static_cast<unsigned int>(items.size()));
-    }
-    std::printf("\nResumo:\n");
-    const std::string serialized = patch.dump(2);
-    constexpr std::size_t kMaxSummaryLength = 1400;
-    std::printf("%s%s\n\nPressione qualquer botao para voltar.",
-                serialized.substr(0, kMaxSummaryLength).c_str(),
-                serialized.size() > kMaxSummaryLength ? "\n..." : "");
-    consoleUpdate(NULL);
+    std::printf("%s\n\nPressione qualquer botao para voltar.", message.c_str());
+    consoleUpdate(nullptr);
     waitForAnyButton();
 }
 
-bool getPrompt(std::string& prompt) {
-    SwkbdConfig keyboard;
-    char buffer[1024] = {};
-    if (R_FAILED(swkbdCreate(&keyboard, 0))) {
+bool extractGeminiText(const Value& response, std::string& text,
+                       std::string& error) {
+    const Value* candidates = response.find("candidates");
+    if (candidates == nullptr || !candidates->isArray() ||
+        candidates->asArray().empty()) {
+        error = "A API nao retornou candidatos. Verifique a chave e a quota.";
         return false;
     }
-    swkbdConfigMakePresetDefault(&keyboard);
-    swkbdConfigSetHeaderText(&keyboard, "Descreva a modificacao para o FC 27");
-    const Result result = swkbdShow(&keyboard, buffer, sizeof(buffer));
-    swkbdClose(&keyboard);
-    if (R_FAILED(result)) {
+    const Value& candidate = candidates->asArray()[0];
+    const Value* content = candidate.find("content");
+    const Value* parts = content == nullptr ? nullptr : content->find("parts");
+    if (parts == nullptr || !parts->isArray() || parts->asArray().empty()) {
+        error = "A resposta Gemini nao contem content.parts.";
         return false;
     }
-    prompt = trim(buffer);
-    return !prompt.empty();
+    const Value* textValue = parts->asArray()[0].find("text");
+    if (textValue == nullptr || !textValue->isString()) {
+        error = "A resposta Gemini nao contem texto JSON.";
+        return false;
+    }
+    text = textValue->asString();
+    return true;
+}
+
+std::string stripMarkdownFence(const std::string& source) {
+    std::string text = trim(source);
+    if (text.compare(0, 3, "```") == 0) {
+        const std::size_t lineEnd = text.find('\n');
+        if (lineEnd != std::string::npos) {
+            text = text.substr(lineEnd + 1);
+        }
+        const std::size_t closingFence = text.rfind("```");
+        if (closingFence != std::string::npos) {
+            text.erase(closingFence);
+        }
+    }
+    return trim(text);
+}
+
+std::size_t receiveHttpBody(char* data, std::size_t size, std::size_t count,
+                            void* context) {
+    HttpResponse* response = static_cast<HttpResponse*>(context);
+    if (size != 0 && count > static_cast<std::size_t>(-1) / size) {
+        response->tooLarge = true;
+        return 0;
+    }
+    const std::size_t bytes = size * count;
+    if (bytes > kMaxResponseBytes - response->body.size()) {
+        response->tooLarge = true;
+        return 0;
+    }
+    try {
+        response->body.append(data, bytes);
+    } catch (...) {
+        response->allocationFailed = true;
+        return 0;
+    }
+    return bytes;
+}
+
+Value makeGeminiRequest(const std::string& prompt) {
+    const std::string instructions =
+        "You create structured proposals for an EA Sports FC 27 mod. Return only a "
+        "valid JSON object, without Markdown, with exactly these top-level fields: "
+        "patch_name (string), summary (string), transfers (array of objects), "
+        "players (array of objects), teams (array of objects), and locale_edits "
+        "(array of objects). Every player object must have id (integer or string), "
+        "name (string), overall (integer 1-99), potential (integer 1-99), position "
+        "(string), age (integer 10-60), nationality (string), and team_id (integer "
+        "or string). Every locale_edits item must have key and value strings. Use "
+        "realistic descriptive field names for transfers and teams. Do not invent "
+        "binary game asset formats or claim that a proposal has been tested in-game.";
+    Value::Object systemPart;
+    systemPart["text"] = instructions;
+    Value::Array systemParts;
+    systemParts.emplace_back(std::move(systemPart));
+    Value::Object systemInstruction;
+    systemInstruction["parts"] = Value(std::move(systemParts));
+
+    Value::Object userPart;
+    userPart["text"] = prompt;
+    Value::Array userParts;
+    userParts.emplace_back(std::move(userPart));
+    Value::Object userContent;
+    userContent["parts"] = Value(std::move(userParts));
+    Value::Array contents;
+    contents.emplace_back(std::move(userContent));
+
+    Value::Object generationConfig;
+    generationConfig["responseMimeType"] = "application/json";
+    Value::Object request;
+    request["systemInstruction"] = Value(std::move(systemInstruction));
+    request["contents"] = Value(std::move(contents));
+    request["generationConfig"] = Value(std::move(generationConfig));
+    return Value(std::move(request));
+}
+
+bool requestPatch(const AppConfig& config, const std::string& prompt,
+                  Value& patch, std::string& error) {
+    CURL* curl = curl_easy_init();
+    if (curl == nullptr) {
+        error = "Nao foi possivel iniciar libcurl.";
+        return false;
+    }
+    char* escapedKey = curl_easy_escape(
+        curl, config.apiKey.c_str(), static_cast<int>(config.apiKey.size()));
+    if (escapedKey == nullptr) {
+        curl_easy_cleanup(curl);
+        error = "Nao foi possivel codificar a chave Gemini.";
+        return false;
+    }
+    const std::string url = std::string(kGeminiBaseUrl) + config.model +
+                            ":generateContent?key=" + escapedKey;
+    curl_free(escapedKey);
+
+    const std::string requestBody =
+        json_parser::stringify(makeGeminiRequest(prompt));
+    HttpResponse response;
+    curl_slist* headers = curl_slist_append(nullptr, "Content-Type: application/json");
+    if (headers == nullptr) {
+        curl_easy_cleanup(curl);
+        error = "Nao foi possivel alocar os cabecalhos HTTP.";
+        return false;
+    }
+
+    bool optionsOk = true;
+    optionsOk &= curl_easy_setopt(curl, CURLOPT_URL, url.c_str()) == CURLE_OK;
+    optionsOk &= curl_easy_setopt(curl, CURLOPT_POST, 1L) == CURLE_OK;
+    optionsOk &= curl_easy_setopt(curl, CURLOPT_POSTFIELDS, requestBody.c_str()) == CURLE_OK;
+    optionsOk &= curl_easy_setopt(
+                     curl, CURLOPT_POSTFIELDSIZE,
+                     static_cast<long>(requestBody.size())) == CURLE_OK;
+    optionsOk &= curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers) == CURLE_OK;
+    optionsOk &= curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, receiveHttpBody) == CURLE_OK;
+    optionsOk &= curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response) == CURLE_OK;
+    optionsOk &= curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L) == CURLE_OK;
+    optionsOk &= curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L) == CURLE_OK;
+    optionsOk &= curl_easy_setopt(curl, CURLOPT_TIMEOUT, 60L) == CURLE_OK;
+    optionsOk &= curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 15L) == CURLE_OK;
+    optionsOk &= curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L) == CURLE_OK;
+
+    CURLcode result = CURLE_OK;
+    long httpStatus = 0;
+    if (optionsOk) {
+        result = curl_easy_perform(curl);
+        if (result == CURLE_OK) {
+            curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &httpStatus);
+        }
+    }
+    curl_slist_free_all(headers);
+    curl_easy_cleanup(curl);
+
+    if (!optionsOk) {
+        error = "Falha ao configurar a requisicao HTTPS.";
+        return false;
+    }
+    if (result != CURLE_OK) {
+        error = std::string("Falha HTTPS: ") + curl_easy_strerror(result) +
+                ". A verificacao de certificados esta habilitada.";
+        if (response.tooLarge) {
+            error = "A resposta HTTPS excedeu o limite de 2 MiB.";
+        }
+        if (response.allocationFailed) {
+            error = "Memoria insuficiente para receber a resposta HTTPS.";
+        }
+        return false;
+    }
+    if (httpStatus < 200 || httpStatus >= 300) {
+        error = "A API Gemini retornou HTTP " + std::to_string(httpStatus) + ".";
+        return false;
+    }
+
+    Value apiResponse;
+    try {
+        apiResponse = json_parser::parse(response.body);
+    } catch (const std::exception& exception) {
+        error = std::string("Resposta HTTP nao e JSON valido: ") + exception.what();
+        return false;
+    }
+    std::string responseText;
+    if (!extractGeminiText(apiResponse, responseText, error)) {
+        return false;
+    }
+    try {
+        patch = json_parser::parse(stripMarkdownFence(responseText));
+    } catch (const std::exception& exception) {
+        error = std::string("O texto do Gemini nao e JSON valido: ") + exception.what();
+        return false;
+    }
+    return patch_exporter::validatePatch(patch, error);
+}
+
+std::string makePatchPath(const Value& patch) {
+    const std::string slug = makeSlug(getString(patch, "patch_name", "fc27-patch"));
+    std::string path = kPatchDirectory + "/" + slug + "-" +
+                       filenameTimestamp() + ".json";
+    unsigned int suffix = 1;
+    struct stat status {};
+    while (stat(path.c_str(), &status) == 0) {
+        path = kPatchDirectory + "/" + slug + "-" + filenameTimestamp() +
+               "-" + std::to_string(suffix++) + ".json";
+    }
+    return path;
+}
+
+bool saveGeneratedPatch(Value& patch, const std::string& prompt,
+                        const AppConfig& config, std::string& error,
+                        std::string& savedPath) {
+    patch["original_prompt"] = prompt;
+    patch["created_at"] = currentTimestamp();
+    if (!patch_exporter::validatePatch(patch, error)) {
+        return false;
+    }
+    if (!makeDirectories(kPatchDirectory)) {
+        error = "Nao foi possivel criar a biblioteca de patches.";
+        return false;
+    }
+    savedPath = makePatchPath(patch);
+    patch["library_file"] = savedPath;
+    if (!writeJsonFile(savedPath, patch) ||
+        !writeJsonFile(kLastPatchPath, patch)) {
+        error = "Nao foi possivel salvar o patch na biblioteca local.";
+        return false;
+    }
+    if (!patch_exporter::exportPatchFiles(patch, config.titleId, error)) {
+        return false;
+    }
+    return true;
+}
+
+bool generateFromPrompt(const AppConfig& config, const std::string& prompt,
+                        std::string& resultMessage) {
+    if (config.apiKey == kDefaultApiKey || config.apiKey.empty()) {
+        resultMessage = "Configure api_key em " + kConfigPath + " antes de usar Gemini.";
+        return false;
+    }
+    if (!patch_exporter::validTitleId(config.titleId)) {
+        resultMessage = "Title ID invalido. Configure-o com [L].";
+        return false;
+    }
+    if (!isValidModel(config.model)) {
+        resultMessage = "Model invalido em config.json; use um nome de modelo simples.";
+        return false;
+    }
+
+    consoleClear();
+    std::printf("Consultando Gemini e preparando os arquivos do mod...\n");
+    consoleUpdate(nullptr);
+    Value patch;
+    std::string error;
+    if (!requestPatch(config, prompt, patch, error)) {
+        resultMessage = error;
+        return false;
+    }
+    std::string savedPath;
+    if (!saveGeneratedPatch(patch, prompt, config, error, savedPath)) {
+        resultMessage = error + "\nArquivo da biblioteca: " + savedPath;
+        return false;
+    }
+    resultMessage = "Patch aplicado: " + getString(patch, "patch_name") +
+                    "\nSalvo em: " + savedPath +
+                    "\nLayeredFS: " +
+                    patch_exporter::getRomfsDirectory(config.titleId);
+    return true;
+}
+
+const std::vector<std::string>& presets() {
+    static const std::vector<std::string> values = {
+        "Atualizar transferências recentes e elencos do Brasileirão Série A",
+        "Licenciar nomes reais de clubes, ligas e competições brasileiras",
+        "Atualizar overalls e potenciais das principais promessas sub-21",
+        "Criar elenco clássico All-Stars com lendas do futebol mundial"
+    };
+    return values;
+}
+
+bool choosePreset(PadState& pad, std::string& prompt) {
+    std::size_t selected = 0;
+    while (appletMainLoop()) {
+        consoleClear();
+        std::printf("Presets rapidos - FC 27\nUse Cima/Baixo e A para escolher.\n\n");
+        for (std::size_t index = 0; index < presets().size(); ++index) {
+            std::printf("%c %s\n", index == selected ? '>' : ' ',
+                        presets()[index].c_str());
+        }
+        std::printf("\n[B] Voltar");
+        consoleUpdate(nullptr);
+
+        padUpdate(&pad);
+        const u64 buttons = padGetButtonsDown(&pad);
+        if ((buttons & HidNpadButton_B) != 0) {
+            return false;
+        }
+        if ((buttons & HidNpadButton_Up) != 0) {
+            selected = (selected + presets().size() - 1) % presets().size();
+        } else if ((buttons & HidNpadButton_Down) != 0) {
+            selected = (selected + 1) % presets().size();
+        } else if ((buttons & HidNpadButton_A) != 0) {
+            prompt = presets()[selected];
+            return true;
+        }
+    }
+    return false;
+}
+
+bool confirmDelete(PadState& pad) {
+    consoleClear();
+    std::printf("Excluir este arquivo da biblioteca?\n[A] Confirmar   [B] Cancelar");
+    consoleUpdate(nullptr);
+    while (appletMainLoop()) {
+        padUpdate(&pad);
+        if (padGetButtons(&pad) == 0) {
+            break;
+        }
+    }
+    while (appletMainLoop()) {
+        padUpdate(&pad);
+        const u64 buttons = padGetButtonsDown(&pad);
+        if ((buttons & HidNpadButton_A) != 0) {
+            return true;
+        }
+        if ((buttons & HidNpadButton_B) != 0) {
+            return false;
+        }
+    }
+    return false;
+}
+
+bool activateSavedPatch(const std::string& filename, const AppConfig& config,
+                        std::string& message) {
+    Value patch;
+    std::string error;
+    if (!readJsonFile(kPatchDirectory + "/" + filename, patch, error)) {
+        message = error;
+        return false;
+    }
+    if (!patch_exporter::validatePatch(patch, error)) {
+        message = error;
+        return false;
+    }
+    if (!patch_exporter::exportPatchFiles(patch, config.titleId, error)) {
+        message = error;
+        return false;
+    }
+    if (!writeJsonFile(kLastPatchPath, patch)) {
+        message = "Patch aplicado, mas nao foi possivel atualizar o relatorio local.";
+        return false;
+    }
+    message = "Patch ativado: " + getString(patch, "patch_name") +
+              "\nLayeredFS: " +
+              patch_exporter::getRomfsDirectory(config.titleId);
+    return true;
+}
+
+void runPatchManager(PadState& pad, const AppConfig& config) {
+    std::vector<std::string> files = listSavedPatches();
+    if (files.empty()) {
+        showMessage("A biblioteca de patches esta vazia.");
+        return;
+    }
+    std::size_t selected = 0;
+    while (appletMainLoop()) {
+        consoleClear();
+        std::printf("Gerenciador de patches (%u)\n", static_cast<unsigned int>(files.size()));
+        std::printf("Ativo: %s\n\n", activePatchName(config.titleId).c_str());
+        const std::size_t start = selected > 5 ? selected - 5 : 0;
+        const std::size_t finish = std::min(files.size(), start + 11);
+        for (std::size_t index = start; index < finish; ++index) {
+            std::printf("%c %s\n", index == selected ? '>' : ' ',
+                        files[index].c_str());
+        }
+        std::printf("\n[Cima/Baixo] Navegar  [A] Ativar  [R] Desativar\n");
+        std::printf("[Minus] Excluir  [B] Voltar");
+        consoleUpdate(nullptr);
+
+        padUpdate(&pad);
+        const u64 buttons = padGetButtonsDown(&pad);
+        if ((buttons & HidNpadButton_B) != 0) {
+            return;
+        }
+        if ((buttons & HidNpadButton_Up) != 0) {
+            selected = (selected + files.size() - 1) % files.size();
+        } else if ((buttons & HidNpadButton_Down) != 0) {
+            selected = (selected + 1) % files.size();
+        } else if ((buttons & HidNpadButton_A) != 0) {
+            std::string message;
+            activateSavedPatch(files[selected], config, message);
+            showMessage(message);
+        } else if ((buttons & HidNpadButton_R) != 0) {
+            std::string error;
+            if (patch_exporter::deactivatePatchFiles(config.titleId, error)) {
+                showMessage(error.empty() ? "Arquivos gerados desativados do LayeredFS."
+                                          : error);
+            } else {
+                showMessage(error);
+            }
+        } else if ((buttons & HidNpadButton_Minus) != 0 &&
+                   confirmDelete(pad)) {
+            const std::string path = kPatchDirectory + "/" + files[selected];
+            if (std::remove(path.c_str()) != 0) {
+                showMessage("Nao foi possivel excluir o arquivo selecionado.");
+            } else {
+                files = listSavedPatches();
+                if (files.empty()) {
+                    showMessage("Patch excluido. A biblioteca esta vazia.");
+                    return;
+                }
+                selected = std::min(selected, files.size() - 1);
+                showMessage("Patch excluido da biblioteca. Arquivos ja ativados permanecem; "
+                            "use [R] para desativa-los.");
+            }
+        }
+    }
+}
+
+void showLastPatchReport(const AppConfig& config) {
+    Value patch;
+    std::string error;
+    if (!readJsonFile(kLastPatchPath, patch, error) || !patch.isObject()) {
+        showMessage("Nenhum relatorio disponivel.\n" + error);
+        return;
+    }
+    const std::string report =
+        "Patch: " + getString(patch, "patch_name", "sem nome") +
+        "\nResumo: " + getString(patch, "summary", "sem resumo") +
+        "\nJogadores: " + std::to_string(countField(patch, "players")) +
+        "\nTransferencias: " + std::to_string(countField(patch, "transfers")) +
+        "\nTimes: " + std::to_string(countField(patch, "teams")) +
+        "\nTextos: " + std::to_string(countField(patch, "locale_edits")) +
+        "\nArquivo da biblioteca: " +
+        getString(patch, "library_file", kLastPatchPath) +
+        "\nLua: " + patch_exporter::getRomfsDirectory(config.titleId) +
+        "/data/fifarna/lua/assets/ai_squad_overrides.lua" +
+        "\nStrings: " + patch_exporter::getRomfsDirectory(config.titleId) +
+        "/data/locale/ai_patch_strings.txt" +
+        "\nINI: " + patch_exporter::getRomfsDirectory(config.titleId) +
+        "/locale.ini" +
+        "\nManifesto: " + patch_exporter::getRomfsDirectory(config.titleId) +
+        "/ai_patch_manifest.json";
+    showMessage(report);
+}
+
+bool configureTitleId(AppConfig& config, std::string& message) {
+    std::string titleId;
+    if (!showKeyboard("Digite o Title ID (16 digitos hex)", 16, titleId)) {
+        return false;
+    }
+    if (!patch_exporter::validTitleId(titleId)) {
+        message = "Title ID invalido. Sao necessarios 16 caracteres hexadecimais.";
+        return false;
+    }
+    const std::string previous = config.titleId;
+    config.titleId = titleId;
+    std::string error;
+    if (!saveConfig(config, error)) {
+        config.titleId = previous;
+        message = error;
+        return false;
+    }
+    message = "Title ID salvo: " + config.titleId;
+    return true;
+}
+
+void waitForPlus() {
+    PadState pad;
+    padConfigureInput(1, HidNpadStyleSet_NpadStandard);
+    padInitializeDefault(&pad);
+    while (appletMainLoop()) {
+        padUpdate(&pad);
+        if ((padGetButtonsDown(&pad) & HidNpadButton_Plus) != 0) {
+            break;
+        }
+        consoleUpdate(nullptr);
+    }
 }
 
 }  // namespace
 
 int main() {
     consoleInit(nullptr);
-    bool socketInitialized = false;
-    bool curlInitialized = false;
+    padConfigureInput(1, HidNpadStyleSet_NpadStandard);
 
+    bool nifmReady = R_SUCCEEDED(nifmInitialize(NifmServiceType_User));
     const Result socketResult = socketInitializeDefault();
-    if (R_SUCCEEDED(socketResult)) {
-        socketInitialized = true;
-    } else {
-        std::printf("Falha ao inicializar a rede (0x%08X).\n",
-                    static_cast<unsigned int>(socketResult));
-    }
-
-    if (socketInitialized && curl_global_init(CURL_GLOBAL_DEFAULT) == CURLE_OK) {
-        curlInitialized = true;
-    } else if (socketInitialized) {
-        std::printf("Falha ao inicializar libcurl.\n");
-    }
+    const bool socketReady = R_SUCCEEDED(socketResult);
+    const bool curlReady = socketReady &&
+        curl_global_init(CURL_GLOBAL_DEFAULT) == CURLE_OK;
 
     AppConfig config;
-    std::string error;
-    bool configLoaded = false;
-    if (curlInitialized) {
-        configLoaded = loadConfig(config, error);
+    bool createdConfig = false;
+    std::string configError;
+    const bool configReady = loadConfig(config, configError, createdConfig);
+    if (!configReady && configError.empty()) {
+        configError = "Configuracao indisponivel.";
     }
 
-    if (!configLoaded && curlInitialized) {
-        std::printf("Erro: %s\n", error.c_str());
-    }
-    if (configLoaded && config.apiKey == kDefaultApiKey) {
-        std::printf("Configure %s/config.json no SD.\n",
-                    kConfigDirectory);
-        std::printf("Preencha api_key com sua chave da API Gemini.\n");
-    } else if (configLoaded && !validTitleId(config.titleId)) {
-        std::printf("title_id invalido. Use exatamente 16 caracteres hexadecimais.\n");
-        configLoaded = false;
-    }
-
-    if (!configLoaded || !curlInitialized) {
-        std::printf("\nPressione + para sair.");
+    if (!socketReady || !curlReady) {
+        std::printf("Falha ao inicializar rede/libcurl.\n");
+        std::printf("socket: 0x%08X\n", static_cast<unsigned int>(socketResult));
+        std::printf("Pressione [+] para sair.");
         consoleUpdate(nullptr);
-        PadState waitPad;
-        padConfigureInput(1, HidNpadStyleSet_NpadStandard);
-        padInitializeDefault(&waitPad);
-        while (appletMainLoop()) {
-            padUpdate(&waitPad);
-            if ((padGetButtonsDown(&waitPad) & HidNpadButton_Plus) != 0) {
-                break;
-            }
-            consoleUpdate(nullptr);
-        }
+        waitForPlus();
     } else {
         PadState pad;
-        padConfigureInput(1, HidNpadStyleSet_NpadStandard);
         padInitializeDefault(&pad);
-
+        std::string message;
         while (appletMainLoop()) {
+            renderHome(config, nifmReady, createdConfig, configError);
             padUpdate(&pad);
             const u64 buttons = padGetButtonsDown(&pad);
 
@@ -426,60 +904,40 @@ int main() {
                 break;
             }
             if ((buttons & HidNpadButton_A) != 0) {
-                if (config.apiKey == kDefaultApiKey) {
-                    consoleClear();
-                    std::printf("Preencha api_key em:\n%s/config.json\n\n",
-                                kConfigDirectory);
-                    std::printf("Depois reinicie o aplicativo.");
-                    consoleUpdate(nullptr);
-                } else {
-                    std::string prompt;
-                    if (getPrompt(prompt)) {
-                        consoleClear();
-                        std::printf("Enviando pedido ao Gemini...\n");
-                        consoleUpdate(nullptr);
-                        json patch;
-                        if (requestPatch(config.apiKey, prompt, patch, error) &&
-                            savePatch(patch, config.titleId, error)) {
-                            std::printf("Patch JSON salvo em:\n%s\n",
-                                        kLastPatchPath);
-                            std::printf("e na pasta LayeredFS do titulo %s.\n",
-                                        config.titleId.c_str());
-                        } else {
-                            std::printf("Erro: %s\n", error.c_str());
-                        }
-                        std::printf("\nPressione qualquer botao para voltar.");
-                        consoleUpdate(nullptr);
-                        while (appletMainLoop()) {
-                            padUpdate(&pad);
-                            if (padGetButtonsDown(&pad) != 0) {
-                                break;
-                            }
-                            consoleUpdate(nullptr);
-                        }
-                    }
+                std::string prompt;
+                if (showKeyboard("Descreva o patch (ate 500 caracteres)", 500, prompt)) {
+                    generateFromPrompt(config, prompt, message);
+                    showMessage(message);
                 }
+            } else if ((buttons & HidNpadButton_X) != 0) {
+                std::string prompt;
+                if (choosePreset(pad, prompt)) {
+                    generateFromPrompt(config, prompt, message);
+                    showMessage(message);
+                }
+            } else if ((buttons & HidNpadButton_Y) != 0) {
+                runPatchManager(pad, config);
+            } else if ((buttons & HidNpadButton_L) != 0) {
+                message.clear();
+                if (configureTitleId(config, message)) {
+                    showMessage(message);
+                } else if (!message.empty()) {
+                    showMessage(message);
+                }
+            } else if ((buttons & HidNpadButton_B) != 0) {
+                showLastPatchReport(config);
             }
-            if ((buttons & HidNpadButton_B) != 0) {
-                displayPatchSummary();
-            }
-
-            consoleClear();
-            std::printf("FC27-Gemini-Patcher\n\n");
-            std::printf("[A] Criar patch com Gemini\n");
-            std::printf("[B] Exibir resumo do ultimo patch\n");
-            std::printf("[+] Sair\n\n");
-            std::printf("LayeredFS recebe o JSON gerado; ele nao e um\n");
-            std::printf("formato de mod especifico do jogo.");
-            consoleUpdate(nullptr);
         }
     }
 
-    if (curlInitialized) {
+    if (curlReady) {
         curl_global_cleanup();
     }
-    if (socketInitialized) {
+    if (socketReady) {
         socketExit();
+    }
+    if (nifmReady) {
+        nifmExit();
     }
     consoleExit(nullptr);
     return 0;
