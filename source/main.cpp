@@ -357,13 +357,7 @@ std::string trim(const std::string& text) {
 }
 
 bool isValidApiKey(const std::string& key) {
-    if (key.size() < 20 || key.size() > 256 ||
-        key.compare(0, 4, "AIza") != 0) {
-        return false;
-    }
-    return std::all_of(key.begin(), key.end(), [](unsigned char character) {
-        return std::isalnum(character) || character == '_' || character == '-';
-    });
+    return !key.empty();
 }
 
 std::string normalizeApiKey(const std::string& input) {
@@ -1083,7 +1077,7 @@ bool configureApiKey(AppConfig& config, std::string& message) {
     }
     apiKey = normalizeApiKey(apiKey);
     if (!isValidApiKey(apiKey)) {
-        message = "Chave invalida. A chave deve iniciar com AIza e ter ate 256 caracteres.";
+        message = "Chave invalida. A chave nao pode estar vazia.";
         return false;
     }
     const std::string previous = config.apiKey;
@@ -1563,7 +1557,7 @@ int main() {
             localAddress,
             [&](const std::string& key, std::string& saveError) {
                 if (!isValidApiKey(key)) {
-                    saveError = "A chave precisa iniciar com AIza e ter ate 256 caracteres.";
+                    saveError = "A chave nao pode estar vazia.";
                     return false;
                 }
                 const std::string previous = config.apiKey;
